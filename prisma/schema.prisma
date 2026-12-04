@@ -638,3 +638,89 @@ model StoryView {
   @@index([storyId])
   @@map("story_views")
 }
+
+// ============================================================================
+// Threads Studio Desktop License & HWID Management
+// ============================================================================
+
+enum StudioLicensePlan {
+  MONTHLY
+  SIX_MONTH
+  LIFETIME
+}
+
+enum StudioLicenseStatus {
+  ACTIVE
+  SUSPENDED
+  REVOKED
+}
+
+enum StudioHwidResetActor {
+  USER
+  SUPPORT
+}
+
+model StudioLicense {
+  id             String              @id @default(uuid())
+  licenseKey     String              @unique @map("license_key")
+  plan           StudioLicensePlan   @default(MONTHLY)
+  status         StudioLicenseStatus @default(ACTIVE)
+  hwid           String?             @map("hwid")
+  hwidBoundAt    DateTime?           @map("hwid_bound_at")
+  activatedAt    DateTime?           @map("activated_at")
+  expiresAt      DateTime?           @map("expires_at")
+  durationDays   Int?                @map("duration_days")
+  customerName   String?             @map("customer_name")
+  customerEmail  String?             @map("customer_email")
+  note           String?             @db.Text
+  lastVerifiedAt DateTime?           @map("last_verified_at")
+  lastAppVersion String?             @map("last_app_version")
+  lastPlatform   String?             @map("last_platform")
+  lastIp         String?             @map("last_ip")
+  metadata       Json?
+  createdAt      DateTime            @default(now()) @map("created_at")
+  updatedAt      DateTime            @updatedAt @map("updated_at")
+
+  hwidResetLogs StudioLicenseHwidResetLog[]
+  verifyLogs    StudioLicenseVerifyLog[]
+
+  @@index([status, plan])
+  @@index([hwid])
+  @@index([expiresAt])
+  @@map("studio_licenses")
+}
+
+model StudioLicenseHwidResetLog {
+  id           String               @id @default(uuid())
+  licenseId    String               @map("license_id")
+  previousHwid String?              @map("previous_hwid")
+  newHwid      String?              @map("new_hwid")
+  actor        StudioHwidResetActor @default(USER)
+  reason       String?              @db.VarChar(500)
+  ipAddress    String?              @map("ip_address")
+  createdAt    DateTime             @default(now()) @map("created_at")
+
+  license StudioLicense @relation(fields: [licenseId], references: [id], onDelete: Cascade)
+
+  @@index([licenseId, actor, createdAt])
+  @@map("studio_license_hwid_reset_logs")
+}
+
+model StudioLicenseVerifyLog {
+  id                String   @id @default(uuid())
+  licenseId         String?  @map("license_id")
+  licenseKeyAttempt String   @map("license_key_attempt")
+  hwid              String
+  appVersion        String?  @map("app_version")
+  platform          String?  @map("platform")
+  ipAddress         String?  @map("ip_address")
+  success           Boolean
+  errorCode         String?  @map("error_code")
+  createdAt         DateTime @default(now()) @map("created_at")
+
+  license StudioLicense? @relation(fields: [licenseId], references: [id], onDelete: SetNull)
+
+  @@index([licenseId, createdAt])
+  @@index([hwid, createdAt])
+  @@map("studio_license_verify_logs")
+}
