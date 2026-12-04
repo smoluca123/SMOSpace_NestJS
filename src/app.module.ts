@@ -29,6 +29,7 @@ import { PushModule } from 'src/resources/push/push.module';
 import { UserGatewayModule } from 'src/resources/gateways/user/user.module';
 import { LoggerModule } from 'src/libs/logger';
 import { RateLimiterModule } from 'src/common/services/rate-limiter.module';
+import { StudioLicenseModule } from 'src/resources/studio-license/studio-license.module';
 @Module({
   imports: [
     ConfigModule.forRoot({
@@ -155,6 +156,7 @@ import { RateLimiterModule } from 'src/common/services/rate-limiter.module';
     StoryModule,
     CallModule,
     PushModule,
+    StudioLicenseModule,
     LoggerModule,
   ],
   controllers: [AppController],
