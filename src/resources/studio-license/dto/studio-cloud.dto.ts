@@ -1,10 +1,16 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { StudioCloudMediaCategory } from '@prisma/client';
+import {
+  StudioCloudFolderScope,
+  StudioCloudMediaCategory,
+} from '@prisma/client';
 import { Type } from 'class-transformer';
 import {
+  ArrayMaxSize,
+  ArrayMinSize,
   IsArray,
   IsBoolean,
   IsEnum,
+  IsIn,
   IsInt,
   IsNotEmpty,
   IsNumber,
@@ -28,13 +34,142 @@ export class MultipartPartDto {
   etag: string;
 }
 
+export const CLOUD_SORT_VALUES = [
+  'newest',
+  'oldest',
+  'name_asc',
+  'name_desc',
+  'size_desc',
+  'size_asc',
+  'views_desc',
+] as const;
+
+export type CloudSortBy = (typeof CLOUD_SORT_VALUES)[number];
+
+// ---- Folders & Batch Move & Multipart Abort ----
+
+export class ListCloudFoldersQueryDto {
+  @ApiPropertyOptional({ enum: StudioCloudFolderScope })
+  @IsOptional()
+  @IsEnum(StudioCloudFolderScope)
+  scope?: StudioCloudFolderScope;
+}
+
+export class CreateCloudFolderDto {
+  @ApiProperty({ enum: StudioCloudFolderScope })
+  @IsEnum(StudioCloudFolderScope)
+  scope: StudioCloudFolderScope;
+
+  @ApiProperty({ example: 'Minecraft Parkour' })
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(120)
+  name: string;
+
+  @ApiPropertyOptional({ nullable: true })
+  @IsOptional()
+  @IsString()
+  parent_id?: string | null;
+}
+
+export class PatchCloudFolderDto {
+  @ApiPropertyOptional({ example: 'Minecraft Parkour 4K' })
+  @IsOptional()
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(120)
+  name?: string;
+
+  @ApiPropertyOptional({
+    nullable: true,
+    description: 'Target parent folder ID, or null to move to root',
+  })
+  @IsOptional()
+  @IsString()
+  parent_id?: string | null;
+}
+
+export class MoveCloudItemsDto {
+  @ApiProperty({ enum: ['preset', 'project', 'media', 'preview'] })
+  @IsIn(['preset', 'project', 'media', 'preview'])
+  item_type: 'preset' | 'project' | 'media' | 'preview';
+
+  @ApiProperty({ type: [String] })
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(100)
+  @IsString({ each: true })
+  item_ids: string[];
+
+  @ApiPropertyOptional({
+    nullable: true,
+    description: 'Destination folder ID, or null to move to root',
+  })
+  @IsOptional()
+  @IsString()
+  target_folder_id?: string | null;
+}
+
+export class AbortMultipartUploadDto {
+  @ApiProperty({ enum: ['project', 'media', 'preview'] })
+  @IsIn(['project', 'media', 'preview'])
+  item_type: 'project' | 'media' | 'preview';
+
+  @ApiProperty()
+  @IsString()
+  @IsNotEmpty()
+  object_id: string;
+
+  @ApiProperty()
+  @IsString()
+  @IsNotEmpty()
+  storage_key: string;
+
+  @ApiPropertyOptional({ nullable: true })
+  @IsOptional()
+  @IsString()
+  upload_id?: string | null;
+}
+
 // ---- Cloud Presets ----
+
+export class ListCloudPresetsQueryDto {
+  @ApiPropertyOptional({
+    description: 'Folder UUID, "root" for unfiled items, or omit for all',
+  })
+  @IsOptional()
+  @IsString()
+  folder_id?: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  @MaxLength(160)
+  q?: string;
+
+  @ApiPropertyOptional({
+    description: 'Filter by uploader license ID, or "me" for current license',
+  })
+  @IsOptional()
+  @IsString()
+  created_by_license_id?: string;
+
+  @ApiPropertyOptional({ enum: CLOUD_SORT_VALUES })
+  @IsOptional()
+  @IsIn(CLOUD_SORT_VALUES)
+  sort_by?: CloudSortBy;
+}
 
 export class UpsertCloudPresetDto {
   @ApiPropertyOptional()
   @IsOptional()
   @IsString()
   cloud_id?: string | null;
+
+  @ApiPropertyOptional({ nullable: true })
+  @IsOptional()
+  @IsString()
+  folder_id?: string | null;
 
   @ApiProperty({ example: 'TikTok Viral 9:16' })
   @IsString()
@@ -58,13 +193,59 @@ export class UpsertCloudPresetDto {
   checksum_sha256?: string;
 }
 
+export class PatchCloudPresetDto {
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(160)
+  name?: string;
+
+  @ApiPropertyOptional({ nullable: true })
+  @IsOptional()
+  @IsString()
+  folder_id?: string | null;
+}
+
 // ---- Cloud Projects (.tsproj) ----
+
+export class ListCloudProjectsQueryDto {
+  @ApiPropertyOptional({
+    description: 'Folder UUID, "root" for unfiled items, or omit for all',
+  })
+  @IsOptional()
+  @IsString()
+  folder_id?: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  @MaxLength(160)
+  q?: string;
+
+  @ApiPropertyOptional({
+    description: 'Filter by uploader license ID, or "me" for current license',
+  })
+  @IsOptional()
+  @IsString()
+  created_by_license_id?: string;
+
+  @ApiPropertyOptional({ enum: CLOUD_SORT_VALUES })
+  @IsOptional()
+  @IsIn(CLOUD_SORT_VALUES)
+  sort_by?: CloudSortBy;
+}
 
 export class InitCloudProjectUploadDto {
   @ApiPropertyOptional()
   @IsOptional()
   @IsString()
   cloud_id?: string | null;
+
+  @ApiPropertyOptional({ nullable: true })
+  @IsOptional()
+  @IsString()
+  folder_id?: string | null;
 
   @ApiProperty({ example: 'Drama Threads #42' })
   @IsString()
@@ -135,6 +316,11 @@ export class CommitCloudProjectUploadDto {
   @MaxLength(160)
   name?: string;
 
+  @ApiPropertyOptional({ nullable: true })
+  @IsOptional()
+  @IsString()
+  folder_id?: string | null;
+
   @ApiPropertyOptional()
   @IsOptional()
   @IsString()
@@ -178,6 +364,20 @@ export class CommitCloudProjectUploadDto {
   parts?: MultipartPartDto[] | null;
 }
 
+export class PatchCloudProjectDto {
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(160)
+  name?: string;
+
+  @ApiPropertyOptional({ nullable: true })
+  @IsOptional()
+  @IsString()
+  folder_id?: string | null;
+}
+
 // ---- Cloud Media Assets ----
 
 export class ListCloudMediaQueryDto {
@@ -185,6 +385,13 @@ export class ListCloudMediaQueryDto {
   @IsOptional()
   @IsEnum(StudioCloudMediaCategory)
   category?: StudioCloudMediaCategory;
+
+  @ApiPropertyOptional({
+    description: 'Folder UUID, "root" for unfiled items, or omit for all',
+  })
+  @IsOptional()
+  @IsString()
+  folder_id?: string;
 
   @ApiPropertyOptional()
   @IsOptional()
@@ -197,12 +404,34 @@ export class ListCloudMediaQueryDto {
   @IsString()
   @MaxLength(120)
   folder_tag?: string;
+
+  @ApiPropertyOptional({
+    description: 'Filter by uploader license ID, or "me" for current license',
+  })
+  @IsOptional()
+  @IsString()
+  created_by_license_id?: string;
+
+  @ApiPropertyOptional({ enum: ['all', 'video', 'gif', 'image', 'audio'] })
+  @IsOptional()
+  @IsIn(['all', 'video', 'gif', 'image', 'audio'])
+  file_type?: 'all' | 'video' | 'gif' | 'image' | 'audio';
+
+  @ApiPropertyOptional({ enum: CLOUD_SORT_VALUES })
+  @IsOptional()
+  @IsIn(CLOUD_SORT_VALUES)
+  sort_by?: CloudSortBy;
 }
 
 export class InitCloudMediaUploadDto {
   @ApiProperty({ enum: StudioCloudMediaCategory })
   @IsEnum(StudioCloudMediaCategory)
   category: StudioCloudMediaCategory;
+
+  @ApiPropertyOptional({ nullable: true })
+  @IsOptional()
+  @IsString()
+  folder_id?: string | null;
 
   @ApiProperty()
   @IsString()
@@ -304,13 +533,62 @@ export class PatchCloudMediaDto {
   @ApiPropertyOptional()
   @IsOptional()
   @IsString()
+  @IsNotEmpty()
+  @MaxLength(255)
+  file_name?: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
   @MaxLength(120)
   folder_tag?: string;
+
+  @ApiPropertyOptional({ nullable: true })
+  @IsOptional()
+  @IsString()
+  folder_id?: string | null;
 }
 
 // ---- Cloud Preview Videos (720p · 30fps) ----
 
+export class ListCloudPreviewsQueryDto {
+  @ApiPropertyOptional({
+    description: 'Folder UUID, "root" for unfiled items, or omit for all',
+  })
+  @IsOptional()
+  @IsString()
+  folder_id?: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  @MaxLength(160)
+  q?: string;
+
+  @ApiPropertyOptional({
+    description: 'Filter by uploader license ID, or "me" for current license',
+  })
+  @IsOptional()
+  @IsString()
+  created_by_license_id?: string;
+
+  @ApiPropertyOptional({ description: '"true" or "false"' })
+  @IsOptional()
+  @IsIn(['true', 'false'])
+  is_public?: 'true' | 'false';
+
+  @ApiPropertyOptional({ enum: CLOUD_SORT_VALUES })
+  @IsOptional()
+  @IsIn(CLOUD_SORT_VALUES)
+  sort_by?: CloudSortBy;
+}
+
 export class InitCloudPreviewUploadDto {
+  @ApiPropertyOptional({ nullable: true })
+  @IsOptional()
+  @IsString()
+  folder_id?: string | null;
+
   @ApiProperty()
   @IsString()
   @IsNotEmpty()
@@ -369,6 +647,20 @@ export class InitCloudPreviewUploadDto {
   thumbnail_size_bytes?: number;
 }
 
+export class CommitCloudPreviewUploadDto {
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  upload_id?: string | null;
+
+  @ApiPropertyOptional({ type: [MultipartPartDto] })
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => MultipartPartDto)
+  parts?: MultipartPartDto[] | null;
+}
+
 export class PatchCloudPreviewDto {
   @ApiPropertyOptional()
   @IsOptional()
@@ -381,4 +673,9 @@ export class PatchCloudPreviewDto {
   @IsOptional()
   @IsBoolean()
   is_public?: boolean;
+
+  @ApiPropertyOptional({ nullable: true })
+  @IsOptional()
+  @IsString()
+  folder_id?: string | null;
 }

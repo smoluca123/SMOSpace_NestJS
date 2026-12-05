@@ -681,6 +681,15 @@ enum StudioCloudMediaCategory {
   BGM_AUDIO
 }
 
+enum StudioCloudFolderScope {
+  BACKGROUND_VIDEO
+  MEME_VIDEO
+  BGM_AUDIO
+  PROJECT
+  PREVIEW
+  PRESET
+}
+
 model StudioLicense {
   id                     String              @id @default(uuid())
   licenseKey             String              @unique @map("license_key")
@@ -716,6 +725,7 @@ model StudioLicense {
 
   hwidResetLogs        StudioLicenseHwidResetLog[]
   verifyLogs           StudioLicenseVerifyLog[]
+  createdFolders       StudioCloudFolder[]       @relation("FolderCreatedBy")
   createdPresets       StudioCloudPreset[]       @relation("PresetCreatedBy")
   createdProjects      StudioCloudProject[]      @relation("ProjectCreatedBy")
   createdMediaAssets   StudioCloudMediaAsset[]   @relation("MediaCreatedBy")
@@ -777,6 +787,7 @@ model StudioCloudWorkspace {
 
   ownerLicense  StudioLicense             @relation("WorkspaceOwner", fields: [ownerLicenseId], references: [id], onDelete: Cascade)
   members       StudioLicense[]           @relation("WorkspaceMembers")
+  folders       StudioCloudFolder[]
   presets       StudioCloudPreset[]
   projects      StudioCloudProject[]
   mediaAssets   StudioCloudMediaAsset[]
@@ -785,9 +796,35 @@ model StudioCloudWorkspace {
   @@map("studio_cloud_workspaces")
 }
 
+model StudioCloudFolder {
+  id                 String                 @id @default(uuid())
+  workspaceId        String                 @map("workspace_id")
+  scope              StudioCloudFolderScope
+  name               String
+  parentId           String?                @map("parent_id")
+  createdByLicenseId String?                @map("created_by_license_id")
+  createdByLabel     String?                @map("created_by_label")
+  createdAt          DateTime               @default(now()) @map("created_at")
+  updatedAt          DateTime               @updatedAt @map("updated_at")
+
+  workspace        StudioCloudWorkspace      @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  parent           StudioCloudFolder?        @relation("CloudFolderHierarchy", fields: [parentId], references: [id], onDelete: SetNull)
+  children         StudioCloudFolder[]       @relation("CloudFolderHierarchy")
+  createdByLicense StudioLicense?            @relation("FolderCreatedBy", fields: [createdByLicenseId], references: [id], onDelete: SetNull)
+  presets          StudioCloudPreset[]
+  projects         StudioCloudProject[]
+  mediaAssets      StudioCloudMediaAsset[]
+  previewVideos    StudioCloudPreviewVideo[]
+
+  @@index([workspaceId, scope, parentId])
+  @@index([workspaceId, createdByLicenseId])
+  @@map("studio_cloud_folders")
+}
+
 model StudioCloudPreset {
   id                 String   @id @default(uuid())
   workspaceId        String   @map("workspace_id")
+  folderId           String?  @map("folder_id")
   name               String
   configJson         Json     @map("config_json")
   cloudRefsJson      Json?    @map("cloud_refs_json")
@@ -801,15 +838,19 @@ model StudioCloudPreset {
   updatedAt          DateTime @updatedAt @map("updated_at")
 
   workspace        StudioCloudWorkspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  folder           StudioCloudFolder?   @relation(fields: [folderId], references: [id], onDelete: SetNull)
   createdByLicense StudioLicense?       @relation("PresetCreatedBy", fields: [createdByLicenseId], references: [id], onDelete: SetNull)
 
   @@index([workspaceId, updatedAt])
+  @@index([workspaceId, folderId])
+  @@index([workspaceId, createdByLicenseId])
   @@map("studio_cloud_presets")
 }
 
 model StudioCloudProject {
   id                  String                  @id @default(uuid())
   workspaceId         String                  @map("workspace_id")
+  folderId            String?                 @map("folder_id")
   name                String
   sourceUrl           String?                 @map("source_url") @db.Text
   postCode            String?                 @map("post_code")
@@ -827,15 +868,19 @@ model StudioCloudProject {
   updatedAt           DateTime                @updatedAt @map("updated_at")
 
   workspace        StudioCloudWorkspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  folder           StudioCloudFolder?   @relation(fields: [folderId], references: [id], onDelete: SetNull)
   createdByLicense StudioLicense?       @relation("ProjectCreatedBy", fields: [createdByLicenseId], references: [id], onDelete: SetNull)
 
   @@index([workspaceId, status, updatedAt])
+  @@index([workspaceId, folderId])
+  @@index([workspaceId, createdByLicenseId])
   @@map("studio_cloud_projects")
 }
 
 model StudioCloudMediaAsset {
   id                 String                   @id @default(uuid())
   workspaceId        String                   @map("workspace_id")
+  folderId           String?                  @map("folder_id")
   category           StudioCloudMediaCategory
   title              String
   fileName           String                   @map("file_name")
@@ -857,16 +902,20 @@ model StudioCloudMediaAsset {
   updatedAt          DateTime                 @updatedAt @map("updated_at")
 
   workspace        StudioCloudWorkspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  folder           StudioCloudFolder?   @relation(fields: [folderId], references: [id], onDelete: SetNull)
   createdByLicense StudioLicense?       @relation("MediaCreatedBy", fields: [createdByLicenseId], references: [id], onDelete: SetNull)
 
   @@index([workspaceId, category, status, createdAt])
   @@index([workspaceId, category, checksumSha256])
+  @@index([workspaceId, folderId])
+  @@index([workspaceId, createdByLicenseId])
   @@map("studio_cloud_media_assets")
 }
 
 model StudioCloudPreviewVideo {
   id                 String                  @id @default(uuid())
   workspaceId        String                  @map("workspace_id")
+  folderId           String?                 @map("folder_id")
   shareToken         String                  @unique @map("share_token")
   title              String
   postCode           String?                 @map("post_code")
@@ -888,8 +937,11 @@ model StudioCloudPreviewVideo {
   updatedAt          DateTime                @updatedAt @map("updated_at")
 
   workspace        StudioCloudWorkspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  folder           StudioCloudFolder?   @relation(fields: [folderId], references: [id], onDelete: SetNull)
   createdByLicense StudioLicense?       @relation("PreviewCreatedBy", fields: [createdByLicenseId], references: [id], onDelete: SetNull)
 
   @@index([workspaceId, status, createdAt])
+  @@index([workspaceId, folderId])
+  @@index([workspaceId, createdByLicenseId])
   @@map("studio_cloud_preview_videos")
 }
