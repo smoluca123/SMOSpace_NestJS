@@ -61,6 +61,9 @@ export function mediaCategoryToFolderScope(
   if (category === StudioCloudMediaCategory.BGM_AUDIO) {
     return StudioCloudFolderScope.BGM_AUDIO;
   }
+  if (category === StudioCloudMediaCategory.BRANDING_ASSET) {
+    return StudioCloudFolderScope.BRANDING_ASSET;
+  }
   return StudioCloudFolderScope.MEME_VIDEO;
 }
 
@@ -68,7 +71,8 @@ export function isMediaFolderScope(scope: StudioCloudFolderScope): boolean {
   return (
     scope === StudioCloudFolderScope.BACKGROUND_VIDEO ||
     scope === StudioCloudFolderScope.MEME_VIDEO ||
-    scope === StudioCloudFolderScope.BGM_AUDIO
+    scope === StudioCloudFolderScope.BGM_AUDIO ||
+    scope === StudioCloudFolderScope.BRANDING_ASSET
   );
 }
 
