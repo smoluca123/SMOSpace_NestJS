@@ -34,37 +34,63 @@ export interface CompletedMultipartPart {
 }
 
 /**
- * Dedicated Storj S3-compatible object storage service for Threads Studio
- * Cloud Workspace assets, projects, presets backups, and 720p preview videos.
+ * Storj S3-compatible object storage service for Threads Studio Cloud Workspace
+ * assets, projects, preset backups, and 720p preview videos.
  *
- * Uses private bucket + short-lived presigned URLs so video/media traffic flows
- * directly between Electron clients / browsers and Storj edge nodes.
+ * Reads dedicated `STORJ_S3_*` variables first and automatically falls back to
+ * SMOSpace's existing `S3_*` configuration (`S3_ENDPOINT`, `S3_REGION`,
+ * `S3_BUCKET_NAME`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`).
+ *
+ * When sharing `S3_BUCKET_NAME`, all Studio objects are isolated cleanly under
+ * the `threads-studio/` key prefix (overrideable via `STORJ_S3_KEY_PREFIX`).
  */
 @Injectable()
 export class StorjS3Service {
   private readonly logger = new Logger(StorjS3Service.name);
   private readonly client: S3Client | null;
   private readonly bucket: string;
+  private readonly keyPrefix: string;
   private readonly publicBaseUrl: string;
   private readonly presignExpiresSec: number;
   private readonly streamExpiresSec: number;
 
   constructor(private readonly configService: ConfigService) {
-    const endpoint = (
-      this.configService.get<string>('STORJ_S3_ENDPOINT') || ''
-    ).trim();
-    const region = (
-      this.configService.get<string>('STORJ_S3_REGION') || 'us-east-1'
-    ).trim();
-    const accessKeyId = (
-      this.configService.get<string>('STORJ_S3_ACCESS_KEY_ID') || ''
-    ).trim();
-    const secretAccessKey = (
-      this.configService.get<string>('STORJ_S3_SECRET_ACCESS_KEY') || ''
-    ).trim();
-    this.bucket = (
+    const dedicatedBucket = (
       this.configService.get<string>('STORJ_S3_BUCKET') || ''
     ).trim();
+    const sharedBucket = (
+      this.configService.get<string>('S3_BUCKET_NAME') || ''
+    ).trim();
+
+    const endpoint = (
+      this.configService.get<string>('STORJ_S3_ENDPOINT') ||
+      this.configService.get<string>('S3_ENDPOINT') ||
+      ''
+    ).trim();
+    const region = (
+      this.configService.get<string>('STORJ_S3_REGION') ||
+      this.configService.get<string>('S3_REGION') ||
+      'us-east-1'
+    ).trim();
+    const accessKeyId = (
+      this.configService.get<string>('STORJ_S3_ACCESS_KEY_ID') ||
+      this.configService.get<string>('S3_ACCESS_KEY_ID') ||
+      ''
+    ).trim();
+    const secretAccessKey = (
+      this.configService.get<string>('STORJ_S3_SECRET_ACCESS_KEY') ||
+      this.configService.get<string>('S3_SECRET_ACCESS_KEY') ||
+      ''
+    ).trim();
+    this.bucket = dedicatedBucket || sharedBucket;
+
+    const configuredPrefix = this.configService.get<string>(
+      'STORJ_S3_KEY_PREFIX',
+    );
+    const defaultPrefix = dedicatedBucket ? '' : 'threads-studio';
+    this.keyPrefix = (configuredPrefix ?? defaultPrefix)
+      .trim()
+      .replace(/^\/+|\/+$/g, '');
 
     this.publicBaseUrl = (
       this.configService.get<string>('STUDIO_PUBLIC_BASE_URL') ||
@@ -93,10 +119,13 @@ export class StorjS3Service {
           secretAccessKey,
         },
       });
+      this.logger.log(
+        `Threads Studio Storj S3 ready (bucket=${this.bucket}, prefix=${this.keyPrefix || '<root>'})`,
+      );
     } else {
       this.client = null;
       this.logger.warn(
-        'Storj S3 is not fully configured (STORJ_S3_ENDPOINT / BUCKET / ACCESS_KEY_ID / SECRET_ACCESS_KEY). Studio Cloud endpoints will return 503 until configured.',
+        'Storj S3 is not fully configured (checked STORJ_S3_* and S3_* env vars). Studio Cloud endpoints will return 503 until configured.',
       );
     }
   }
@@ -107,6 +136,13 @@ export class StorjS3Service {
 
   getPublicBaseUrl(): string {
     return this.publicBaseUrl;
+  }
+
+  resolveObjectKey(logicalKey: string): string {
+    const cleaned = logicalKey.replace(/^\/+/, '');
+    if (!this.keyPrefix) return cleaned;
+    if (cleaned.startsWith(`${this.keyPrefix}/`)) return cleaned;
+    return `${this.keyPrefix}/${cleaned}`;
   }
 
   buildPreviewShareUrl(shareToken: string): string {
@@ -134,7 +170,7 @@ export class StorjS3Service {
     const client = this.requireClient();
     const cmd = new PutObjectCommand({
       Bucket: this.bucket,
-      Key: params.key,
+      Key: this.resolveObjectKey(params.key),
       ContentType: params.contentType,
     });
     return getSignedUrl(client, cmd, {
@@ -151,7 +187,7 @@ export class StorjS3Service {
     const client = this.requireClient();
     const cmd = new GetObjectCommand({
       Bucket: this.bucket,
-      Key: params.key,
+      Key: this.resolveObjectKey(params.key),
       ResponseContentDisposition: params.downloadFileName
         ? `attachment; filename="${params.downloadFileName.replace(/["\r\n]/g, '_')}"`
         : undefined,
@@ -180,6 +216,7 @@ export class StorjS3Service {
     partSizeBytes?: number;
   }): Promise<MultipartInitResult> {
     const client = this.requireClient();
+    const objectKey = this.resolveObjectKey(params.key);
     // S3 multipart requires >= 5 MiB per part; use 16 MiB default for good throughput.
     const basePartSize = params.partSizeBytes ?? 16 * 1024 * 1024;
     const minPartSizeForLimit = Math.ceil(params.totalSizeBytes / 10000);
@@ -196,7 +233,7 @@ export class StorjS3Service {
     const created = await client.send(
       new CreateMultipartUploadCommand({
         Bucket: this.bucket,
-        Key: params.key,
+        Key: objectKey,
         ContentType: params.contentType,
       }),
     );
@@ -214,7 +251,7 @@ export class StorjS3Service {
         client,
         new UploadPartCommand({
           Bucket: this.bucket,
-          Key: params.key,
+          Key: objectKey,
           UploadId: uploadId,
           PartNumber: partNumber,
         }),
@@ -246,7 +283,7 @@ export class StorjS3Service {
     await client.send(
       new CompleteMultipartUploadCommand({
         Bucket: this.bucket,
-        Key: params.key,
+        Key: this.resolveObjectKey(params.key),
         UploadId: params.uploadId,
         MultipartUpload: { Parts: sorted },
       }),
@@ -259,7 +296,7 @@ export class StorjS3Service {
       await this.client.send(
         new AbortMultipartUploadCommand({
           Bucket: this.bucket,
-          Key: key,
+          Key: this.resolveObjectKey(key),
           UploadId: uploadId,
         }),
       );
@@ -276,7 +313,7 @@ export class StorjS3Service {
       const res = await client.send(
         new HeadObjectCommand({
           Bucket: this.bucket,
-          Key: key,
+          Key: this.resolveObjectKey(key),
         }),
       );
       return typeof res.ContentLength === 'number' ? res.ContentLength : 0;
@@ -291,7 +328,7 @@ export class StorjS3Service {
     await client.send(
       new PutObjectCommand({
         Bucket: this.bucket,
-        Key: key,
+        Key: this.resolveObjectKey(key),
         Body: payload,
         ContentType: 'application/json; charset=utf-8',
       }),
@@ -305,7 +342,7 @@ export class StorjS3Service {
       await this.client.send(
         new DeleteObjectCommand({
           Bucket: this.bucket,
-          Key: key,
+          Key: this.resolveObjectKey(key),
         }),
       );
     } catch (err) {
