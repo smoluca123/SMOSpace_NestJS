@@ -1,13 +1,39 @@
 import { Module } from '@nestjs/common';
 import { PrismaModule } from 'src/prisma/prisma.module';
 import { StudioLicenseAdminGuard } from 'src/resources/studio-license/guards/studio-license-admin.guard';
+import { StudioLicenseAuthGuard } from 'src/resources/studio-license/guards/studio-license-auth.guard';
+import { StorjS3Service } from 'src/resources/studio-license/storj-s3.service';
+import { StudioAdminService } from 'src/resources/studio-license/studio-admin.service';
+import { StudioCloudController } from 'src/resources/studio-license/studio-cloud.controller';
+import { StudioCloudService } from 'src/resources/studio-license/studio-cloud.service';
 import { StudioLicenseController } from 'src/resources/studio-license/studio-license.controller';
 import { StudioLicenseService } from 'src/resources/studio-license/studio-license.service';
+import { StudioPreviewPublicController } from 'src/resources/studio-license/studio-preview-public.controller';
+import { StudioTeamController } from 'src/resources/studio-license/studio-team.controller';
+import { StudioTeamService } from 'src/resources/studio-license/studio-team.service';
 
 @Module({
   imports: [PrismaModule],
-  controllers: [StudioLicenseController],
-  providers: [StudioLicenseService, StudioLicenseAdminGuard],
-  exports: [StudioLicenseService],
+  controllers: [
+    StudioLicenseController,
+    StudioTeamController,
+    StudioCloudController,
+    StudioPreviewPublicController,
+  ],
+  providers: [
+    StorjS3Service,
+    StudioLicenseService,
+    StudioTeamService,
+    StudioCloudService,
+    StudioAdminService,
+    StudioLicenseAdminGuard,
+    StudioLicenseAuthGuard,
+  ],
+  exports: [
+    StudioLicenseService,
+    StudioTeamService,
+    StudioCloudService,
+    StorjS3Service,
+  ],
 })
 export class StudioLicenseModule {}

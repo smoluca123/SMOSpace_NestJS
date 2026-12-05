@@ -1,10 +1,16 @@
-import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common';
 import {
   Prisma,
+  StudioCloudWorkspace,
   StudioHwidResetActor,
   StudioLicense,
-  StudioLicensePlan,
   StudioLicenseStatus,
+  StudioTeamRole,
 } from '@prisma/client';
 import { PrismaService } from 'src/prisma/prisma.service';
 import {
@@ -17,11 +23,16 @@ import {
   StudioLicenseVerifyResponse,
   VerifyStudioLicenseDto,
 } from 'src/resources/studio-license/dto/studio-license.dto';
+import { StudioAdminActor } from 'src/resources/studio-license/guards/studio-license-admin.guard';
+import { ensureWorkspaceForLicense } from 'src/resources/studio-license/guards/studio-license-auth.guard';
 import {
   computeDaysRemaining,
+  evaluateAdminHwidResetQuota,
   evaluateHwidResetQuota,
+  gbToBytesBigInt,
   generateFormattedLicenseKey,
   HwidResetQuotaEvaluation,
+  isTeamPlan,
   LICENSE_PLAN_POLICIES,
   maskLicenseKey,
   normalizeHwid,
@@ -36,9 +47,58 @@ export class StudioLicenseService {
 
   constructor(private readonly prisma: PrismaService) {}
 
+  private buildNotFoundResponse(
+    normalizedKey: string,
+    hwid: string,
+    message: string,
+  ): StudioLicenseVerifyResponse {
+    return {
+      valid: false,
+      error_code: 'INVALID_KEY',
+      plan: 'none',
+      plan_label: 'Chưa kích hoạt',
+      status: 'INVALID',
+      key_masked: maskLicenseKey(normalizedKey),
+      hwid,
+      bound_hwid_masked: null,
+      activated_at: null,
+      expires_at: null,
+      days_remaining: null,
+      message,
+      hwid_reset: null,
+      threads_config: null,
+      is_admin: false,
+      team_role: 'none',
+      workspace_id: null,
+      workspace_name: null,
+      max_seats: 1,
+      used_seats: 1,
+      cloud_storage_limit_bytes: 0,
+      cloud_storage_used_bytes: 0,
+      member_label: null,
+      parent_license_masked: null,
+    };
+  }
+
+  private async countUsedSeats(
+    ownerLicenseId: string,
+    client: PrismaService | Prisma.TransactionClient = this.prisma,
+  ): Promise<number> {
+    const activeMembers = await client.studioLicense.count({
+      where: {
+        parentLicenseId: ownerLicenseId,
+        teamRole: StudioTeamRole.MEMBER,
+        status: { not: StudioLicenseStatus.REVOKED },
+      },
+    });
+    return 1 + activeMembers;
+  }
+
   /**
    * Verify a Threads Studio license key against the requesting machine's HWID.
-   * First-time verification activates the key and binds it to the machine HWID.
+   * - Admin licenses (`isAdmin = true`) bypass HWID binding and work on any machine.
+   * - Team MEMBER licenses inherit active status and expiry from their parent Owner license.
+   * - Lazily provisions a Cloud Workspace upon valid verification.
    */
   async verifyLicense(
     dto: VerifyStudioLicenseDto,
@@ -64,25 +124,26 @@ export class StudioLicenseService {
         errorCode: 'INVALID_KEY',
       });
 
-      return {
-        valid: false,
-        error_code: 'INVALID_KEY',
-        plan: 'none',
-        plan_label: 'Chưa kích hoạt',
-        status: 'INVALID',
-        key_masked: maskLicenseKey(normalizedKey),
-        hwid: normalizedHwid,
-        bound_hwid_masked: null,
-        activated_at: null,
-        expires_at: null,
-        days_remaining: null,
-        message: 'License key không tồn tại. Vui lòng kiểm tra lại.',
-        hwid_reset: null,
-        threads_config: null,
-      };
+      return this.buildNotFoundResponse(
+        normalizedKey,
+        normalizedHwid,
+        'License key không tồn tại. Vui lòng kiểm tra lại.',
+      );
     }
 
+    const parentLicense =
+      license.teamRole === StudioTeamRole.MEMBER && license.parentLicenseId
+        ? await this.prisma.studioLicense.findUnique({
+            where: { id: license.parentLicenseId },
+          })
+        : null;
+
     const resetQuota = await this.loadResetQuota(license, now);
+    const ownerForMeta = parentLicense ?? license;
+    const existingWorkspace = await this.prisma.studioCloudWorkspace.findUnique(
+      { where: { ownerLicenseId: ownerForMeta.id } },
+    );
+    const existingUsedSeats = await this.countUsedSeats(ownerForMeta.id);
 
     // 1. Check administrative revocation / suspension first.
     if (license.status !== StudioLicenseStatus.ACTIVE) {
@@ -92,7 +153,7 @@ export class StudioLicenseService {
           : 'SUSPENDED';
       const message =
         errorCode === 'REVOKED'
-          ? 'License key đã bị thu hồi. Vui lòng liên hệ Support.'
+          ? 'License key đã bị thu hồi. Vui lòng liên hệ Support hoặc Chủ Team.'
           : 'License key đang bị tạm khóa. Vui lòng liên hệ Support.';
 
       await this.recordVerifyLog({
@@ -108,6 +169,9 @@ export class StudioLicenseService {
 
       return this.buildResponse({
         license,
+        parentLicense,
+        workspace: existingWorkspace,
+        usedSeats: existingUsedSeats,
         valid: false,
         errorCode,
         requestHwid: normalizedHwid,
@@ -117,8 +181,50 @@ export class StudioLicenseService {
       });
     }
 
-    // 2. Check expiration (for non-lifetime licenses that already have expiresAt set).
-    if (license.expiresAt && license.expiresAt.getTime() <= now.getTime()) {
+    // 1b. If Team MEMBER, verify parent Owner license is active and not expired.
+    if (license.teamRole === StudioTeamRole.MEMBER) {
+      const parentExpired =
+        parentLicense?.expiresAt &&
+        parentLicense.expiresAt.getTime() <= now.getTime();
+      if (
+        !parentLicense ||
+        parentLicense.status !== StudioLicenseStatus.ACTIVE ||
+        parentExpired
+      ) {
+        await this.recordVerifyLog({
+          licenseId: license.id,
+          licenseKeyAttempt: maskLicenseKey(normalizedKey),
+          hwid: normalizedHwid,
+          appVersion: dto.app_version,
+          platform: dto.platform,
+          ipAddress: clientIp,
+          success: false,
+          errorCode: 'PARENT_LICENSE_INACTIVE',
+        });
+
+        return this.buildResponse({
+          license,
+          parentLicense,
+          workspace: existingWorkspace,
+          usedSeats: existingUsedSeats,
+          valid: false,
+          errorCode: 'PARENT_LICENSE_INACTIVE',
+          requestHwid: normalizedHwid,
+          message:
+            'License gói Team gốc đã hết hạn hoặc bị tạm khóa. Vui lòng liên hệ Chủ Team.',
+          resetQuota,
+          now,
+        });
+      }
+    }
+
+    // 2. Check expiration (inheriting parent expiry for Team MEMBER keys).
+    const effectiveExpiresAt =
+      license.teamRole === StudioTeamRole.MEMBER && parentLicense
+        ? (parentLicense.expiresAt ?? license.expiresAt)
+        : license.expiresAt;
+
+    if (effectiveExpiresAt && effectiveExpiresAt.getTime() <= now.getTime()) {
       await this.recordVerifyLog({
         licenseId: license.id,
         licenseKeyAttempt: maskLicenseKey(normalizedKey),
@@ -132,17 +238,21 @@ export class StudioLicenseService {
 
       return this.buildResponse({
         license,
+        parentLicense,
+        workspace: existingWorkspace,
+        usedSeats: existingUsedSeats,
         valid: false,
         errorCode: 'EXPIRED',
         requestHwid: normalizedHwid,
-        message: 'License key đã hết hạn sử dụng. Vui lòng gia hạn để tiếp tục.',
+        message:
+          'License key đã hết hạn sử dụng. Vui lòng gia hạn để tiếp tục.',
         resetQuota,
         now,
       });
     }
 
-    // 3. Enforce HWID binding (first activation / unbound binds immediately; mismatch rejects).
-    if (license.hwid && license.hwid !== normalizedHwid) {
+    // 3. Enforce HWID binding for non-admin licenses.
+    if (!license.isAdmin && license.hwid && license.hwid !== normalizedHwid) {
       await this.recordVerifyLog({
         licenseId: license.id,
         licenseKeyAttempt: maskLicenseKey(normalizedKey),
@@ -162,6 +272,9 @@ export class StudioLicenseService {
 
       return this.buildResponse({
         license,
+        parentLicense,
+        workspace: existingWorkspace,
+        usedSeats: existingUsedSeats,
         valid: false,
         errorCode: 'HWID_MISMATCH',
         requestHwid: normalizedHwid,
@@ -171,11 +284,15 @@ export class StudioLicenseService {
       });
     }
 
-    // 4. First activation or valid recurring check -> persist binding & heartbeat telemetry.
+    // 4. First activation or valid recurring check -> persist telemetry & ensure Cloud Workspace.
     const policy = LICENSE_PLAN_POLICIES[license.plan];
     const nextActivatedAt = license.activatedAt ?? now;
-    let nextExpiresAt = license.expiresAt;
-    if (!license.activatedAt && !nextExpiresAt) {
+    let nextExpiresAt = effectiveExpiresAt;
+    if (
+      !license.activatedAt &&
+      !nextExpiresAt &&
+      license.teamRole !== StudioTeamRole.MEMBER
+    ) {
       const effectiveDays = license.durationDays ?? policy.defaultDurationDays;
       if (effectiveDays && effectiveDays > 0) {
         nextExpiresAt = new Date(now.getTime() + effectiveDays * MS_PER_DAY);
@@ -185,8 +302,13 @@ export class StudioLicenseService {
     const updated = await this.prisma.studioLicense.update({
       where: { id: license.id },
       data: {
-        hwid: normalizedHwid,
-        hwidBoundAt: license.hwid ? license.hwidBoundAt : now,
+        // Admin keys never lock to a single HWID so they run on unlimited devices.
+        hwid: license.isAdmin ? license.hwid : normalizedHwid,
+        hwidBoundAt: license.isAdmin
+          ? license.hwidBoundAt
+          : license.hwid
+            ? license.hwidBoundAt
+            : now,
         activatedAt: nextActivatedAt,
         expiresAt: nextExpiresAt,
         lastVerifiedAt: now,
@@ -195,6 +317,13 @@ export class StudioLicenseService {
         lastIp: clientIp ?? license.lastIp,
       },
     });
+
+    const workspace = await ensureWorkspaceForLicense(
+      this.prisma,
+      updated,
+      parentLicense,
+    );
+    const usedSeats = await this.countUsedSeats(ownerForMeta.id);
 
     await this.recordVerifyLog({
       licenseId: updated.id,
@@ -207,24 +336,29 @@ export class StudioLicenseService {
       errorCode: 'OK',
     });
 
+    const okMessage = updated.isAdmin
+      ? `License Admin (${policy.labelVi}) đang hoạt động (không giới hạn thiết bị).`
+      : license.activatedAt
+        ? `License ${policy.labelVi} đang hoạt động.`
+        : `Kích hoạt ${policy.labelVi} thành công và đã gắn với thiết bị này.`;
+
     return this.buildResponse({
       license: updated,
+      parentLicense,
+      workspace,
+      usedSeats,
       valid: true,
       errorCode: 'OK',
       requestHwid: normalizedHwid,
-      message: license.activatedAt
-        ? `License ${policy.labelVi} đang hoạt động.`
-        : `Kích hoạt ${policy.labelVi} thành công và đã gắn với thiết bị này.`,
+      message: okMessage,
       resetQuota,
       now,
     });
   }
 
   /**
-   * Self-service HWID transfer enforcing plan quotas atomically inside a DB transaction:
-   * - MONTHLY: forbidden (must contact support)
-   * - SIX_MONTH: max 2 user resets per 180-day rolling window
-   * - LIFETIME: max 1 user reset per 60-day rolling window
+   * Self-service HWID transfer enforcing plan quotas atomically inside a DB transaction.
+   * Admin licenses bypass limits and never consume quota.
    */
   async resetHwidByUser(
     dto: ResetStudioLicenseHwidDto,
@@ -234,29 +368,30 @@ export class StudioLicenseService {
     const newHwid = normalizeHwid(dto.new_hwid);
     const now = new Date();
 
-    const result = await this.prisma.$transaction(async (tx) => {
+    return this.prisma.$transaction(async (tx) => {
       const license = await tx.studioLicense.findUnique({
         where: { licenseKey: normalizedKey },
       });
 
       if (!license) {
-        return {
-          valid: false,
-          error_code: 'INVALID_KEY' as StudioLicenseErrorCode,
-          plan: 'none',
-          plan_label: 'Chưa kích hoạt',
-          status: 'INVALID',
-          key_masked: maskLicenseKey(normalizedKey),
-          hwid: newHwid,
-          bound_hwid_masked: null,
-          activated_at: null,
-          expires_at: null,
-          days_remaining: null,
-          message: 'License key không tồn tại.',
-          hwid_reset: null,
-          threads_config: null,
-        };
+        return this.buildNotFoundResponse(
+          normalizedKey,
+          newHwid,
+          'License key không tồn tại.',
+        );
       }
+
+      const parentLicense =
+        license.teamRole === StudioTeamRole.MEMBER && license.parentLicenseId
+          ? await tx.studioLicense.findUnique({
+              where: { id: license.parentLicenseId },
+            })
+          : null;
+      const ownerForMeta = parentLicense ?? license;
+      const existingWorkspace = await tx.studioCloudWorkspace.findUnique({
+        where: { ownerLicenseId: ownerForMeta.id },
+      });
+      const usedSeats = await this.countUsedSeats(ownerForMeta.id, tx);
 
       const policy = LICENSE_PLAN_POLICIES[license.plan];
       const resetQuota = await this.loadResetQuota(license, now, tx);
@@ -268,18 +403,55 @@ export class StudioLicenseService {
             : 'SUSPENDED';
         return this.buildResponse({
           license,
+          parentLicense,
+          workspace: existingWorkspace,
+          usedSeats,
           valid: false,
           errorCode,
           requestHwid: newHwid,
-          message: 'License key không ở trạng thái hoạt động nên không thể đổi HWID.',
+          message:
+            'License key không ở trạng thái hoạt động nên không thể đổi HWID.',
           resetQuota,
           now,
         });
       }
 
-      if (license.expiresAt && license.expiresAt.getTime() <= now.getTime()) {
+      if (license.teamRole === StudioTeamRole.MEMBER) {
+        const parentExpired =
+          parentLicense?.expiresAt &&
+          parentLicense.expiresAt.getTime() <= now.getTime();
+        if (
+          !parentLicense ||
+          parentLicense.status !== StudioLicenseStatus.ACTIVE ||
+          parentExpired
+        ) {
+          return this.buildResponse({
+            license,
+            parentLicense,
+            workspace: existingWorkspace,
+            usedSeats,
+            valid: false,
+            errorCode: 'PARENT_LICENSE_INACTIVE',
+            requestHwid: newHwid,
+            message:
+              'License gói Team gốc đã hết hạn hoặc bị khóa nên không thể đổi HWID.',
+            resetQuota,
+            now,
+          });
+        }
+      }
+
+      const effectiveExpiresAt =
+        license.teamRole === StudioTeamRole.MEMBER && parentLicense
+          ? (parentLicense.expiresAt ?? license.expiresAt)
+          : license.expiresAt;
+
+      if (effectiveExpiresAt && effectiveExpiresAt.getTime() <= now.getTime()) {
         return this.buildResponse({
           license,
+          parentLicense,
+          workspace: existingWorkspace,
+          usedSeats,
           valid: false,
           errorCode: 'EXPIRED',
           requestHwid: newHwid,
@@ -289,11 +461,47 @@ export class StudioLicenseService {
         });
       }
 
+      // Admin license: unlimited devices, never burns quota or locks HWID.
+      if (license.isAdmin) {
+        const updated = await tx.studioLicense.update({
+          where: { id: license.id },
+          data: {
+            activatedAt: license.activatedAt ?? now,
+            lastVerifiedAt: now,
+            lastAppVersion: dto.app_version ?? license.lastAppVersion,
+            lastPlatform: dto.platform ?? license.lastPlatform,
+            lastIp: clientIp ?? license.lastIp,
+          },
+        });
+        const workspace = await ensureWorkspaceForLicense(
+          tx,
+          updated,
+          parentLicense,
+        );
+        return this.buildResponse({
+          license: updated,
+          parentLicense,
+          workspace,
+          usedSeats,
+          valid: true,
+          errorCode: 'OK',
+          requestHwid: newHwid,
+          message:
+            'License Admin không bị khóa HWID và có thể sử dụng trên mọi thiết bị.',
+          resetQuota: evaluateAdminHwidResetQuota(),
+          now,
+        });
+      }
+
       // If key is already bound to this exact machine or unbound, do not waste quota.
       if (!license.hwid || license.hwid === newHwid) {
         const nextActivatedAt = license.activatedAt ?? now;
-        let nextExpiresAt = license.expiresAt;
-        if (!license.activatedAt && !nextExpiresAt) {
+        let nextExpiresAt = effectiveExpiresAt;
+        if (
+          !license.activatedAt &&
+          !nextExpiresAt &&
+          license.teamRole !== StudioTeamRole.MEMBER
+        ) {
           const effectiveDays =
             license.durationDays ?? policy.defaultDurationDays;
           if (effectiveDays && effectiveDays > 0) {
@@ -315,12 +523,21 @@ export class StudioLicenseService {
             lastIp: clientIp ?? license.lastIp,
           },
         });
+        const workspace = await ensureWorkspaceForLicense(
+          tx,
+          bound,
+          parentLicense,
+        );
         return this.buildResponse({
           license: bound,
+          parentLicense,
+          workspace,
+          usedSeats,
           valid: true,
           errorCode: 'OK',
           requestHwid: newHwid,
-          message: 'License đã gắn sẵn với thiết bị này (không trừ lượt đổi HWID).',
+          message:
+            'License đã gắn sẵn với thiết bị này (không trừ lượt đổi HWID).',
           resetQuota,
           now,
         });
@@ -329,6 +546,9 @@ export class StudioLicenseService {
       if (!resetQuota.allowed) {
         return this.buildResponse({
           license,
+          parentLicense,
+          workspace: existingWorkspace,
+          usedSeats,
           valid: false,
           errorCode: 'RESET_NOT_ALLOWED_FOR_PLAN',
           requestHwid: newHwid,
@@ -341,6 +561,9 @@ export class StudioLicenseService {
       if (!resetQuota.can_reset_now) {
         return this.buildResponse({
           license,
+          parentLicense,
+          workspace: existingWorkspace,
+          usedSeats,
           valid: false,
           errorCode: 'RESET_QUOTA_EXCEEDED',
           requestHwid: newHwid,
@@ -373,9 +596,17 @@ export class StudioLicenseService {
         },
       });
 
+      const workspace = await ensureWorkspaceForLicense(
+        tx,
+        updated,
+        parentLicense,
+      );
       const updatedQuota = await this.loadResetQuota(updated, now, tx);
       return this.buildResponse({
         license: updated,
+        parentLicense,
+        workspace,
+        usedSeats,
         valid: true,
         errorCode: 'OK',
         requestHwid: newHwid,
@@ -384,77 +615,135 @@ export class StudioLicenseService {
         now,
       });
     });
-
-    return result;
   }
 
   /**
-   * Admin: Generate one or a batch of new license keys for MONTHLY / SIX_MONTH / LIFETIME.
+   * Admin: Generate one or a batch of license keys (including TEAM, ENTERPRISE, and Admin keys)
+   * and initialize each key's dedicated Cloud Workspace.
    */
   async adminGenerateLicenses(dto: AdminGenerateLicensesDto) {
     const quantity = dto.quantity ?? 1;
     const policy = LICENSE_PLAN_POLICIES[dto.plan];
+    const isAdmin = Boolean(dto.is_admin);
     const fixedExpiry = dto.expires_at ? new Date(dto.expires_at) : null;
     const durationDays = fixedExpiry
       ? null
       : (dto.duration_days ?? policy.defaultDurationDays);
+    const teamPackage = isTeamPlan(dto.plan);
+    const maxSeats = teamPackage
+      ? Math.max(2, dto.max_seats ?? policy.defaultSeats)
+      : Math.max(1, dto.max_seats ?? 1);
+    const teamRole =
+      teamPackage || maxSeats > 1 ? StudioTeamRole.OWNER : StudioTeamRole.NONE;
+    const storageLimitBytes =
+      dto.cloud_storage_limit_gb !== undefined
+        ? gbToBytesBigInt(dto.cloud_storage_limit_gb)
+        : policy.defaultStorageBytes;
 
-    const created: StudioLicense[] = [];
+    const created: Array<{
+      license: StudioLicense;
+      workspace: StudioCloudWorkspace;
+    }> = [];
+
     for (let i = 0; i < quantity; i += 1) {
-      let key = generateFormattedLicenseKey(dto.plan);
-      // Guard against improbable key collision.
+      let key = generateFormattedLicenseKey(dto.plan, isAdmin);
       while (
         await this.prisma.studioLicense.findUnique({
           where: { licenseKey: key },
           select: { id: true },
         })
       ) {
-        key = generateFormattedLicenseKey(dto.plan);
+        key = generateFormattedLicenseKey(dto.plan, isAdmin);
       }
 
-      const record = await this.prisma.studioLicense.create({
-        data: {
-          licenseKey: key,
-          plan: dto.plan,
-          status: StudioLicenseStatus.ACTIVE,
-          durationDays,
-          expiresAt: fixedExpiry,
-          customerName: dto.customer_name?.trim() || null,
-          customerEmail: dto.customer_email?.trim() || null,
-          note: dto.note?.trim() || null,
-        },
+      const item = await this.prisma.$transaction(async (tx) => {
+        const record = await tx.studioLicense.create({
+          data: {
+            licenseKey: key,
+            plan: dto.plan,
+            status: StudioLicenseStatus.ACTIVE,
+            isAdmin,
+            teamRole,
+            maxSeats,
+            cloudStorageLimitBytes: storageLimitBytes,
+            durationDays,
+            expiresAt: fixedExpiry,
+            customerName: dto.customer_name?.trim() || null,
+            customerEmail: dto.customer_email?.trim() || null,
+            note: dto.note?.trim() || null,
+          },
+        });
+
+        const wsName =
+          dto.workspace_name?.trim() ||
+          (dto.customer_name?.trim()
+            ? `${dto.customer_name.trim()} Workspace`
+            : `Workspace ${maskLicenseKey(record.licenseKey)}`);
+
+        const workspace = await tx.studioCloudWorkspace.create({
+          data: {
+            name:
+              quantity > 1 && dto.workspace_name?.trim()
+                ? `${wsName} #${i + 1}`
+                : wsName,
+            ownerLicenseId: record.id,
+            storageLimitBytes,
+            storageUsedBytes: BigInt(0),
+            maxSeats,
+          },
+        });
+
+        const linked = await tx.studioLicense.update({
+          where: { id: record.id },
+          data: { workspaceId: workspace.id },
+        });
+
+        return { license: linked, workspace };
       });
-      created.push(record);
+
+      created.push(item);
     }
 
     return {
       count: created.length,
       plan: dto.plan,
-      licenses: created.map((item) => ({
-        id: item.id,
-        license_key: item.licenseKey,
-        plan: item.plan,
-        status: item.status,
-        duration_days: item.durationDays,
-        expires_at: item.expiresAt?.toISOString() ?? null,
-        customer_name: item.customerName,
-        customer_email: item.customerEmail,
-        note: item.note,
-        created_at: item.createdAt.toISOString(),
+      licenses: created.map(({ license, workspace }) => ({
+        id: license.id,
+        license_key: license.licenseKey,
+        plan: license.plan,
+        status: license.status,
+        is_admin: license.isAdmin,
+        team_role: license.teamRole,
+        max_seats: license.maxSeats,
+        cloud_storage_limit_bytes: Number(license.cloudStorageLimitBytes),
+        workspace_id: workspace.id,
+        workspace_name: workspace.name,
+        duration_days: license.durationDays,
+        expires_at: license.expiresAt?.toISOString() ?? null,
+        customer_name: license.customerName,
+        customer_email: license.customerEmail,
+        note: license.note,
+        created_at: license.createdAt.toISOString(),
       })),
     };
   }
 
   /**
-   * Admin: Paginated list & search across all studio licenses.
+   * Admin: Paginated list & multi-facet search across all studio licenses.
    */
   async adminListLicenses(query: AdminListLicensesQueryDto) {
     const page = query.page ?? 1;
-    const pageSize = query.pageSize ?? 20;
+    const pageSize = query.pageSize ?? 25;
     const where: Prisma.StudioLicenseWhereInput = {};
 
     if (query.plan) where.plan = query.plan;
     if (query.status) where.status = query.status;
+    if (query.team_role) where.teamRole = query.team_role;
+    if (query.workspace_id?.trim())
+      where.workspaceId = query.workspace_id.trim();
+    if (query.is_admin === 'true') where.isAdmin = true;
+    else if (query.is_admin === 'false') where.isAdmin = false;
+
     if (query.search?.trim()) {
       const term = query.search.trim();
       where.OR = [
@@ -462,6 +751,8 @@ export class StudioLicenseService {
         { hwid: { contains: term, mode: 'insensitive' } },
         { customerName: { contains: term, mode: 'insensitive' } },
         { customerEmail: { contains: term, mode: 'insensitive' } },
+        { memberLabel: { contains: term, mode: 'insensitive' } },
+        { note: { contains: term, mode: 'insensitive' } },
       ];
     }
 
@@ -473,6 +764,15 @@ export class StudioLicenseService {
         skip: (page - 1) * pageSize,
         take: pageSize,
         include: {
+          workspace: {
+            select: {
+              id: true,
+              name: true,
+              storageLimitBytes: true,
+              storageUsedBytes: true,
+              maxSeats: true,
+            },
+          },
           _count: {
             select: {
               hwidResetLogs: true,
@@ -483,27 +783,74 @@ export class StudioLicenseService {
       }),
     ]);
 
+    // Count active (non-REVOKED) members for every owner license in this page in a single groupBy query.
+    const ownerIds = rows
+      .filter((r) => r.teamRole === StudioTeamRole.OWNER || r.maxSeats > 1)
+      .map((r) => r.id);
+    const seatCounts = new Map<string, number>();
+    if (ownerIds.length > 0) {
+      const grouped = await this.prisma.studioLicense.groupBy({
+        by: ['parentLicenseId'],
+        where: {
+          parentLicenseId: { in: ownerIds },
+          teamRole: StudioTeamRole.MEMBER,
+          status: { not: StudioLicenseStatus.REVOKED },
+        },
+        _count: { id: true },
+      });
+      for (const g of grouped) {
+        if (g.parentLicenseId) {
+          seatCounts.set(g.parentLicenseId, g._count.id);
+        }
+      }
+    }
+
     return {
-      items: rows.map((row) => ({
-        id: row.id,
-        license_key: row.licenseKey,
-        plan: row.plan,
-        status: row.status,
-        hwid: row.hwid,
-        hwid_bound_at: row.hwidBoundAt?.toISOString() ?? null,
-        activated_at: row.activatedAt?.toISOString() ?? null,
-        expires_at: row.expiresAt?.toISOString() ?? null,
-        duration_days: row.durationDays,
-        customer_name: row.customerName,
-        customer_email: row.customerEmail,
-        note: row.note,
-        last_verified_at: row.lastVerifiedAt?.toISOString() ?? null,
-        last_app_version: row.lastAppVersion,
-        last_platform: row.lastPlatform,
-        reset_count: row._count.hwidResetLogs,
-        verify_count: row._count.verifyLogs,
-        created_at: row.createdAt.toISOString(),
-      })),
+      items: rows.map((row) => {
+        const isOwner =
+          row.teamRole === StudioTeamRole.OWNER || row.maxSeats > 1;
+        const usedSeats = isOwner ? 1 + (seatCounts.get(row.id) ?? 0) : 1;
+        const limitBytes = row.workspace
+          ? row.workspace.storageLimitBytes
+          : row.cloudStorageLimitBytes;
+        const usedBytes = row.workspace
+          ? row.workspace.storageUsedBytes
+          : BigInt(0);
+
+        return {
+          id: row.id,
+          license_key: row.licenseKey,
+          plan: row.plan,
+          status: row.status,
+          is_admin: row.isAdmin,
+          team_role: row.teamRole,
+          max_seats: row.workspace ? row.workspace.maxSeats : row.maxSeats,
+          used_seats: usedSeats,
+          cloud_storage_limit_bytes: Number(limitBytes),
+          cloud_storage_used_bytes: Number(usedBytes),
+          workspace_id: row.workspaceId,
+          member_label: row.memberLabel,
+          hwid: row.hwid,
+          hwid_bound_at: row.hwidBoundAt?.toISOString() ?? null,
+          activated_at: row.activatedAt?.toISOString() ?? null,
+          expires_at: row.expiresAt?.toISOString() ?? null,
+          duration_days: row.durationDays,
+          customer_name: row.customerName,
+          customer_email: row.customerEmail,
+          note: row.note,
+          metadata:
+            row.metadata && typeof row.metadata === 'object'
+              ? (row.metadata as Record<string, unknown>)
+              : null,
+          last_verified_at: row.lastVerifiedAt?.toISOString() ?? null,
+          last_app_version: row.lastAppVersion,
+          last_platform: row.lastPlatform,
+          reset_count: row._count.hwidResetLogs,
+          verify_count: row._count.verifyLogs,
+          created_at: row.createdAt.toISOString(),
+        };
+      }),
+      total: totalCount,
       totalCount,
       currentPage: page,
       pageSize,
@@ -559,9 +906,14 @@ export class StudioLicenseService {
   }
 
   /**
-   * Admin: Update license status (ACTIVE / SUSPENDED / REVOKED), plan, expiry, or note.
+   * Admin: Update status, plan, admin flag, seats, cloud storage quota, expiry, customer info,
+   * or dynamic threads_config. Enforces self-protection so an Admin cannot lock themselves out.
    */
-  async adminUpdateLicense(licenseKey: string, dto: AdminUpdateLicenseDto) {
+  async adminUpdateLicense(
+    licenseKey: string,
+    dto: AdminUpdateLicenseDto,
+    actor?: StudioAdminActor,
+  ) {
     const normalizedKey = normalizeLicenseKey(licenseKey);
     const existing = await this.prisma.studioLicense.findUnique({
       where: { licenseKey: normalizedKey },
@@ -570,18 +922,113 @@ export class StudioLicenseService {
       throw new NotFoundException(`License key ${normalizedKey} not found.`);
     }
 
-    const updated = await this.prisma.studioLicense.update({
-      where: { id: existing.id },
-      data: {
-        status: dto.status ?? existing.status,
-        plan: dto.plan ?? existing.plan,
-        expiresAt: dto.clear_expiry
-          ? null
-          : dto.expires_at
-            ? new Date(dto.expires_at)
-            : existing.expiresAt,
-        note: dto.note !== undefined ? dto.note.trim() || null : existing.note,
-      },
+    // Self-protection: prevent an Admin authenticated via license key from revoking/demoting themselves.
+    if (actor && !actor.viaSecret && actor.license?.id === existing.id) {
+      if (dto.is_admin === false) {
+        throw new BadRequestException(
+          'Không thể tự gỡ quyền Admin của chính License Key bạn đang sử dụng.',
+        );
+      }
+      if (dto.status && dto.status !== StudioLicenseStatus.ACTIVE) {
+        throw new BadRequestException(
+          'Không thể tự khóa hoặc thu hồi chính License Key Admin đang đăng nhập.',
+        );
+      }
+    }
+
+    const nextPlan = dto.plan ?? existing.plan;
+    const nextMaxSeats =
+      dto.max_seats !== undefined
+        ? Math.max(1, dto.max_seats)
+        : existing.maxSeats;
+    let nextTeamRole = existing.teamRole;
+    if (
+      existing.teamRole === StudioTeamRole.NONE &&
+      (isTeamPlan(nextPlan) || nextMaxSeats > 1)
+    ) {
+      nextTeamRole = StudioTeamRole.OWNER;
+    }
+
+    const nextStorageLimitBytes =
+      dto.cloud_storage_limit_gb !== undefined
+        ? gbToBytesBigInt(dto.cloud_storage_limit_gb)
+        : existing.cloudStorageLimitBytes;
+
+    const nextExpiresAt = dto.clear_expiry
+      ? null
+      : dto.expires_at
+        ? new Date(dto.expires_at)
+        : existing.expiresAt;
+
+    let nextMetadata: Prisma.InputJsonValue | undefined;
+    if (dto.threads_config !== undefined) {
+      const baseMeta =
+        existing.metadata &&
+        typeof existing.metadata === 'object' &&
+        !Array.isArray(existing.metadata)
+          ? { ...(existing.metadata as Record<string, unknown>) }
+          : {};
+      baseMeta.threads_config = dto.threads_config;
+      nextMetadata = baseMeta as Prisma.InputJsonValue;
+    }
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const saved = await tx.studioLicense.update({
+        where: { id: existing.id },
+        data: {
+          status: dto.status ?? existing.status,
+          plan: nextPlan,
+          isAdmin: dto.is_admin !== undefined ? dto.is_admin : existing.isAdmin,
+          teamRole: nextTeamRole,
+          maxSeats: nextMaxSeats,
+          cloudStorageLimitBytes: nextStorageLimitBytes,
+          expiresAt: nextExpiresAt,
+          customerName:
+            dto.customer_name !== undefined
+              ? dto.customer_name.trim() || null
+              : existing.customerName,
+          customerEmail:
+            dto.customer_email !== undefined
+              ? dto.customer_email.trim() || null
+              : existing.customerEmail,
+          note:
+            dto.note !== undefined ? dto.note.trim() || null : existing.note,
+          ...(nextMetadata !== undefined ? { metadata: nextMetadata } : {}),
+        },
+      });
+
+      // Keep owned Cloud Workspace quota & seats synchronized.
+      if (saved.teamRole !== StudioTeamRole.MEMBER) {
+        const ownedWs = await tx.studioCloudWorkspace.findUnique({
+          where: { ownerLicenseId: saved.id },
+        });
+        if (ownedWs) {
+          await tx.studioCloudWorkspace.update({
+            where: { id: ownedWs.id },
+            data: {
+              storageLimitBytes: nextStorageLimitBytes,
+              maxSeats: nextMaxSeats,
+            },
+          });
+        }
+        // Propagate updated quota and expiry to active Team MEMBER seats.
+        if (saved.teamRole === StudioTeamRole.OWNER) {
+          await tx.studioLicense.updateMany({
+            where: {
+              parentLicenseId: saved.id,
+              teamRole: StudioTeamRole.MEMBER,
+              status: { not: StudioLicenseStatus.REVOKED },
+            },
+            data: {
+              plan: saved.plan,
+              cloudStorageLimitBytes: nextStorageLimitBytes,
+              expiresAt: nextExpiresAt,
+            },
+          });
+        }
+      }
+
+      return saved;
     });
 
     return {
@@ -589,9 +1036,65 @@ export class StudioLicenseService {
       license_key: updated.licenseKey,
       plan: updated.plan,
       status: updated.status,
+      is_admin: updated.isAdmin,
+      team_role: updated.teamRole,
+      max_seats: updated.maxSeats,
+      cloud_storage_limit_bytes: Number(updated.cloudStorageLimitBytes),
       expires_at: updated.expiresAt?.toISOString() ?? null,
+      customer_name: updated.customerName,
+      customer_email: updated.customerEmail,
       note: updated.note,
       updated_at: updated.updatedAt.toISOString(),
+    };
+  }
+
+  /**
+   * Admin: Fetch verify logs and HWID reset audit trail for a specific license key.
+   */
+  async adminGetLicenseLogs(licenseKey: string) {
+    const normalizedKey = normalizeLicenseKey(licenseKey);
+    const license = await this.prisma.studioLicense.findUnique({
+      where: { licenseKey: normalizedKey },
+      select: { id: true, licenseKey: true },
+    });
+    if (!license) {
+      throw new NotFoundException(`License key ${normalizedKey} not found.`);
+    }
+
+    const [verifyLogs, hwidResetLogs] = await Promise.all([
+      this.prisma.studioLicenseVerifyLog.findMany({
+        where: { licenseId: license.id },
+        orderBy: { createdAt: 'desc' },
+        take: 100,
+      }),
+      this.prisma.studioLicenseHwidResetLog.findMany({
+        where: { licenseId: license.id },
+        orderBy: { createdAt: 'desc' },
+        take: 50,
+      }),
+    ]);
+
+    return {
+      license_key: license.licenseKey,
+      verify_logs: verifyLogs.map((l) => ({
+        id: l.id,
+        hwid: l.hwid,
+        app_version: l.appVersion,
+        platform: l.platform,
+        ip_address: l.ipAddress,
+        success: l.success,
+        error_code: l.errorCode,
+        created_at: l.createdAt.toISOString(),
+      })),
+      hwid_reset_logs: hwidResetLogs.map((r) => ({
+        id: r.id,
+        previous_hwid: r.previousHwid,
+        new_hwid: r.newHwid,
+        actor: r.actor,
+        reason: r.reason,
+        ip_address: r.ipAddress,
+        created_at: r.createdAt.toISOString(),
+      })),
     };
   }
 
@@ -600,13 +1103,19 @@ export class StudioLicenseService {
     now: Date,
     tx?: Prisma.TransactionClient,
   ): Promise<HwidResetQuotaEvaluation> {
+    if (license.isAdmin) {
+      return evaluateAdminHwidResetQuota();
+    }
+
     const policy = LICENSE_PLAN_POLICIES[license.plan];
     if (!policy.selfResetAllowed || policy.resetWindowDays <= 0) {
-      return evaluateHwidResetQuota(license.plan, [], now);
+      return evaluateHwidResetQuota(license.plan, [], now, false);
     }
 
     const client = tx ?? this.prisma;
-    const cutoff = new Date(now.getTime() - policy.resetWindowDays * MS_PER_DAY);
+    const cutoff = new Date(
+      now.getTime() - policy.resetWindowDays * MS_PER_DAY,
+    );
     const logs = await client.studioLicenseHwidResetLog.findMany({
       where: {
         licenseId: license.id,
@@ -621,11 +1130,15 @@ export class StudioLicenseService {
       license.plan,
       logs.map((row) => row.createdAt),
       now,
+      false,
     );
   }
 
   private buildResponse(params: {
     license: StudioLicense;
+    parentLicense: StudioLicense | null;
+    workspace: StudioCloudWorkspace | null;
+    usedSeats: number;
     valid: boolean;
     errorCode: StudioLicenseErrorCode;
     requestHwid: string;
@@ -633,9 +1146,25 @@ export class StudioLicenseService {
     resetQuota: HwidResetQuotaEvaluation;
     now: Date;
   }): StudioLicenseVerifyResponse {
-    const { license, valid, errorCode, requestHwid, message, resetQuota, now } =
-      params;
-    const policy = LICENSE_PLAN_POLICIES[license.plan];
+    const {
+      license,
+      parentLicense,
+      workspace,
+      usedSeats,
+      valid,
+      errorCode,
+      requestHwid,
+      message,
+      resetQuota,
+      now,
+    } = params;
+    const ownerForPlan = parentLicense ?? license;
+    const policy = LICENSE_PLAN_POLICIES[ownerForPlan.plan];
+    const effectiveExpiresAt =
+      license.teamRole === StudioTeamRole.MEMBER && parentLicense
+        ? (parentLicense.expiresAt ?? license.expiresAt)
+        : license.expiresAt;
+
     const metadataObj =
       license.metadata &&
       typeof license.metadata === 'object' &&
@@ -650,6 +1179,21 @@ export class StudioLicenseService {
         ? (metadataObj.threads_config as Record<string, unknown>)
         : null;
 
+    const teamRoleLower =
+      license.teamRole === StudioTeamRole.OWNER
+        ? 'owner'
+        : license.teamRole === StudioTeamRole.MEMBER
+          ? 'member'
+          : 'none';
+
+    const maxSeats = workspace
+      ? Math.max(1, workspace.maxSeats)
+      : Math.max(1, ownerForPlan.maxSeats);
+    const storageLimitBytes = workspace
+      ? Number(workspace.storageLimitBytes)
+      : Number(ownerForPlan.cloudStorageLimitBytes);
+    const storageUsedBytes = workspace ? Number(workspace.storageUsedBytes) : 0;
+
     return {
       valid,
       error_code: errorCode,
@@ -660,11 +1204,23 @@ export class StudioLicenseService {
       hwid: requestHwid,
       bound_hwid_masked: license.hwid ? maskLicenseKey(license.hwid) : null,
       activated_at: license.activatedAt?.toISOString() ?? null,
-      expires_at: license.expiresAt?.toISOString() ?? null,
-      days_remaining: computeDaysRemaining(license.expiresAt, now),
+      expires_at: effectiveExpiresAt?.toISOString() ?? null,
+      days_remaining: computeDaysRemaining(effectiveExpiresAt, now),
       message,
       hwid_reset: resetQuota,
       threads_config: threadsConfig,
+      is_admin: license.isAdmin,
+      team_role: teamRoleLower,
+      workspace_id: workspace?.id ?? license.workspaceId ?? null,
+      workspace_name: workspace?.name ?? null,
+      max_seats: maxSeats,
+      used_seats: Math.max(1, usedSeats),
+      cloud_storage_limit_bytes: storageLimitBytes,
+      cloud_storage_used_bytes: storageUsedBytes,
+      member_label: license.memberLabel ?? null,
+      parent_license_masked: parentLicense
+        ? maskLicenseKey(parentLicense.licenseKey)
+        : null,
     };
   }
 
