@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  Delete,
   Get,
   HttpCode,
   HttpStatus,
@@ -17,18 +18,27 @@ import { Request } from 'express';
 import {
   AdminGenerateLicensesDto,
   AdminListLicensesQueryDto,
+  AdminListWorkspacesQueryDto,
   AdminResetHwidDto,
   AdminUpdateLicenseDto,
+  AdminWorkspaceObjectsQueryDto,
   ResetStudioLicenseHwidDto,
   VerifyStudioLicenseDto,
 } from 'src/resources/studio-license/dto/studio-license.dto';
-import { StudioLicenseAdminGuard } from 'src/resources/studio-license/guards/studio-license-admin.guard';
+import {
+  StudioAdminRequest,
+  StudioLicenseAdminGuard,
+} from 'src/resources/studio-license/guards/studio-license-admin.guard';
+import { StudioAdminService } from 'src/resources/studio-license/studio-admin.service';
 import { StudioLicenseService } from 'src/resources/studio-license/studio-license.service';
 
 @ApiTags('Threads Studio License')
 @Controller('studio-license')
 export class StudioLicenseController {
-  constructor(private readonly licenseService: StudioLicenseService) {}
+  constructor(
+    private readonly licenseService: StudioLicenseService,
+    private readonly adminService: StudioAdminService,
+  ) {}
 
   private extractClientIp(req: Request): string | null {
     const forwarded = req.headers['x-forwarded-for'];
@@ -42,7 +52,8 @@ export class StudioLicenseController {
   @HttpCode(HttpStatus.OK)
   @Throttle({ default: { limit: 20, ttl: 60000 } })
   @ApiOperation({
-    summary: 'Verify Threads Studio license key and bind HWID on first activation',
+    summary:
+      'Verify Threads Studio license key, bind HWID (bypassed for Admin keys), and return Team/Cloud status',
   })
   async verify(@Body() dto: VerifyStudioLicenseDto, @Req() req: Request) {
     const data = await this.licenseService.verifyLicense(
@@ -62,12 +73,9 @@ export class StudioLicenseController {
   @Throttle({ default: { limit: 10, ttl: 60000 } })
   @ApiOperation({
     summary:
-      'Self-service HWID reset (LIFETIME: 1x/2 months, SIX_MONTH: 2x/6 months, MONTHLY: blocked)',
+      'Self-service HWID reset (unlimited for Admin keys; plan rolling window otherwise)',
   })
-  async resetHwid(
-    @Body() dto: ResetStudioLicenseHwidDto,
-    @Req() req: Request,
-  ) {
+  async resetHwid(@Body() dto: ResetStudioLicenseHwidDto, @Req() req: Request) {
     const data = await this.licenseService.resetHwidByUser(
       dto,
       this.extractClientIp(req),
@@ -80,14 +88,42 @@ export class StudioLicenseController {
     };
   }
 
-  @Post('admin/generate')
+  // ==================== ADMIN ENDPOINTS (Dual Auth Guard) ====================
+
+  @Get('admin/stats')
   @UseGuards(StudioLicenseAdminGuard)
   @ApiHeader({
     name: 'x-license-admin-key',
-    description: 'Admin secret configured via LICENSE_ADMIN_SECRET',
-    required: true,
+    description:
+      'Admin secret (or pass x-studio-license-key with is_admin=true)',
+    required: false,
   })
-  @ApiOperation({ summary: 'Admin: Generate new license key(s)' })
+  @ApiHeader({
+    name: 'x-studio-license-key',
+    description: 'Active Admin License key',
+    required: false,
+  })
+  @ApiOperation({
+    summary: 'Admin: Dashboard KPI stats and top storage consumers',
+  })
+  async adminStats() {
+    const data = await this.adminService.getStats();
+    return {
+      message: 'Admin stats fetched successfully',
+      data,
+      statusCode: HttpStatus.OK,
+      date: new Date(),
+    };
+  }
+
+  @Post('admin/generate')
+  @UseGuards(StudioLicenseAdminGuard)
+  @ApiHeader({ name: 'x-license-admin-key', required: false })
+  @ApiHeader({ name: 'x-studio-license-key', required: false })
+  @ApiOperation({
+    summary:
+      'Admin: Generate new license key(s) (Solo, TEAM, ENTERPRISE, or Admin)',
+  })
   async adminGenerate(@Body() dto: AdminGenerateLicensesDto) {
     const data = await this.licenseService.adminGenerateLicenses(dto);
     return {
@@ -100,11 +136,8 @@ export class StudioLicenseController {
 
   @Get('admin/list')
   @UseGuards(StudioLicenseAdminGuard)
-  @ApiHeader({
-    name: 'x-license-admin-key',
-    description: 'Admin secret configured via LICENSE_ADMIN_SECRET',
-    required: true,
-  })
+  @ApiHeader({ name: 'x-license-admin-key', required: false })
+  @ApiHeader({ name: 'x-studio-license-key', required: false })
   @ApiOperation({ summary: 'Admin: List and search studio licenses' })
   async adminList(@Query() query: AdminListLicensesQueryDto) {
     const data = await this.licenseService.adminListLicenses(query);
@@ -120,14 +153,11 @@ export class StudioLicenseController {
   @Post('admin/reset-hwid')
   @HttpCode(HttpStatus.OK)
   @UseGuards(StudioLicenseAdminGuard)
-  @ApiHeader({
-    name: 'x-license-admin-key',
-    description: 'Admin secret configured via LICENSE_ADMIN_SECRET',
-    required: true,
-  })
+  @ApiHeader({ name: 'x-license-admin-key', required: false })
+  @ApiHeader({ name: 'x-studio-license-key', required: false })
   @ApiOperation({
     summary:
-      'Support/Admin: Manually reset or re-bind HWID (works for MONTHLY too without consuming user quota)',
+      'Support/Admin: Manually reset or re-bind HWID (works for all plans without consuming user quota)',
   })
   async adminResetHwid(@Body() dto: AdminResetHwidDto, @Req() req: Request) {
     const data = await this.licenseService.adminResetHwid(
@@ -142,21 +172,147 @@ export class StudioLicenseController {
     };
   }
 
+  @Get('admin/licenses/:licenseKey/logs')
+  @UseGuards(StudioLicenseAdminGuard)
+  @ApiHeader({ name: 'x-license-admin-key', required: false })
+  @ApiHeader({ name: 'x-studio-license-key', required: false })
+  @ApiOperation({
+    summary: 'Admin: Inspect verify logs and HWID reset history for a key',
+  })
+  async adminLicenseLogs(@Param('licenseKey') licenseKey: string) {
+    const data = await this.licenseService.adminGetLicenseLogs(licenseKey);
+    return {
+      message: 'License audit logs fetched successfully',
+      data,
+      statusCode: HttpStatus.OK,
+      date: new Date(),
+    };
+  }
+
+  @Get('admin/workspaces')
+  @UseGuards(StudioLicenseAdminGuard)
+  @ApiHeader({ name: 'x-license-admin-key', required: false })
+  @ApiHeader({ name: 'x-studio-license-key', required: false })
+  @ApiOperation({
+    summary: 'Admin: List Cloud Workspaces with seat and storage usage',
+  })
+  async adminWorkspaces(@Query() query: AdminListWorkspacesQueryDto) {
+    const data = await this.adminService.listWorkspaces(query);
+    return {
+      type: 'pagination',
+      message: 'Workspaces fetched successfully',
+      data,
+      statusCode: HttpStatus.OK,
+      date: new Date(),
+    };
+  }
+
+  @Get('admin/workspaces/:workspaceId/objects')
+  @UseGuards(StudioLicenseAdminGuard)
+  @ApiHeader({ name: 'x-license-admin-key', required: false })
+  @ApiHeader({ name: 'x-studio-license-key', required: false })
+  @ApiOperation({
+    summary: 'Admin: Browse all Cloud objects inside a workspace',
+  })
+  async adminWorkspaceObjects(
+    @Param('workspaceId') workspaceId: string,
+    @Query() query: AdminWorkspaceObjectsQueryDto,
+  ) {
+    const data = await this.adminService.listWorkspaceObjects(
+      workspaceId,
+      query.type ?? 'all',
+    );
+    return {
+      message: 'Workspace objects fetched successfully',
+      data,
+      statusCode: HttpStatus.OK,
+      date: new Date(),
+    };
+  }
+
+  @Post('admin/workspaces/:workspaceId/recalculate-usage')
+  @HttpCode(HttpStatus.OK)
+  @UseGuards(StudioLicenseAdminGuard)
+  @ApiHeader({ name: 'x-license-admin-key', required: false })
+  @ApiHeader({ name: 'x-studio-license-key', required: false })
+  @ApiOperation({
+    summary: 'Admin: Recalculate exact storage usage for a Cloud Workspace',
+  })
+  async adminRecalculateWorkspaceUsage(
+    @Param('workspaceId') workspaceId: string,
+  ) {
+    const data = await this.adminService.recalculateWorkspaceUsage(workspaceId);
+    return {
+      message: 'Workspace storage usage recalculated successfully',
+      data,
+      statusCode: HttpStatus.OK,
+      date: new Date(),
+    };
+  }
+
+  @Delete('admin/workspaces/:workspaceId/objects/:type/:objectId')
+  @UseGuards(StudioLicenseAdminGuard)
+  @ApiHeader({ name: 'x-license-admin-key', required: false })
+  @ApiHeader({ name: 'x-studio-license-key', required: false })
+  @ApiOperation({
+    summary: 'Admin: Delete a Cloud object from Storj S3 and reclaim quota',
+  })
+  async adminDeleteWorkspaceObject(
+    @Param('workspaceId') workspaceId: string,
+    @Param('type') type: string,
+    @Param('objectId') objectId: string,
+  ) {
+    const data = await this.adminService.deleteWorkspaceObject(
+      workspaceId,
+      type,
+      objectId,
+    );
+    return {
+      message: 'Workspace object deleted successfully',
+      data,
+      statusCode: HttpStatus.OK,
+      date: new Date(),
+    };
+  }
+
+  @Post('admin/storage/cleanup-pending')
+  @HttpCode(HttpStatus.OK)
+  @UseGuards(StudioLicenseAdminGuard)
+  @ApiHeader({ name: 'x-license-admin-key', required: false })
+  @ApiHeader({ name: 'x-studio-license-key', required: false })
+  @ApiOperation({
+    summary:
+      'Admin: Clean up stale PENDING uploads (>2h old) from PostgreSQL and Storj S3',
+  })
+  async adminCleanupPending() {
+    const data = await this.adminService.cleanupPendingUploads();
+    return {
+      message: 'Stale pending uploads cleaned up successfully',
+      data,
+      statusCode: HttpStatus.OK,
+      date: new Date(),
+    };
+  }
+
+  // Keep parameterized route after all static /admin/* routes to prevent path shadowing.
   @Patch('admin/:licenseKey')
   @UseGuards(StudioLicenseAdminGuard)
-  @ApiHeader({
-    name: 'x-license-admin-key',
-    description: 'Admin secret configured via LICENSE_ADMIN_SECRET',
-    required: true,
-  })
+  @ApiHeader({ name: 'x-license-admin-key', required: false })
+  @ApiHeader({ name: 'x-studio-license-key', required: false })
   @ApiOperation({
-    summary: 'Admin: Update license status (ACTIVE/SUSPENDED/REVOKED), plan, or expiry',
+    summary:
+      'Admin: Update license status, plan, admin flag, seats, cloud quota, expiry, or dynamic threads_config',
   })
   async adminUpdate(
     @Param('licenseKey') licenseKey: string,
     @Body() dto: AdminUpdateLicenseDto,
+    @Req() req: StudioAdminRequest,
   ) {
-    const data = await this.licenseService.adminUpdateLicense(licenseKey, dto);
+    const data = await this.licenseService.adminUpdateLicense(
+      licenseKey,
+      dto,
+      req.studioAdminActor,
+    );
     return {
       message: 'License updated successfully',
       data,

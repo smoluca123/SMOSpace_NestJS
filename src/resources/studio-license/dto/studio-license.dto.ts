@@ -1,13 +1,20 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { StudioLicensePlan, StudioLicenseStatus } from '@prisma/client';
+import {
+  StudioLicensePlan,
+  StudioLicenseStatus,
+  StudioTeamRole,
+} from '@prisma/client';
 import { Type } from 'class-transformer';
 import {
   IsBoolean,
   IsEmail,
   IsEnum,
+  IsIn,
   IsInt,
   IsISO8601,
   IsNotEmpty,
+  IsNumber,
+  IsObject,
   IsOptional,
   IsString,
   Max,
@@ -75,7 +82,7 @@ export class ResetStudioLicenseHwidDto {
 }
 
 export class AdminGenerateLicensesDto {
-  @ApiProperty({ enum: StudioLicensePlan, example: StudioLicensePlan.LIFETIME })
+  @ApiProperty({ enum: StudioLicensePlan, example: StudioLicensePlan.TEAM })
   @IsEnum(StudioLicensePlan)
   plan: StudioLicensePlan;
 
@@ -89,7 +96,40 @@ export class AdminGenerateLicensesDto {
 
   @ApiPropertyOptional({
     description:
-      'Optional custom validity days started upon first activation (defaults: 30 for MONTHLY, 180 for SIX_MONTH, null for LIFETIME)',
+      'Grant Admin privilege (unlimited HWID / devices + Desktop Admin Toolbox access)',
+    default: false,
+  })
+  @IsOptional()
+  @IsBoolean()
+  is_admin?: boolean;
+
+  @ApiPropertyOptional({
+    description: 'Total seat count including Team Owner (TEAM / ENTERPRISE)',
+    minimum: 1,
+    maximum: 500,
+  })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(500)
+  max_seats?: number;
+
+  @ApiPropertyOptional({
+    description: 'Cloud storage quota in GB for this license / workspace',
+    minimum: 0,
+    maximum: 10000,
+  })
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0)
+  @Max(10000)
+  cloud_storage_limit_gb?: number;
+
+  @ApiPropertyOptional({
+    description:
+      'Optional custom validity days started upon first activation (null for LIFETIME)',
   })
   @IsOptional()
   @Type(() => Number)
@@ -99,11 +139,18 @@ export class AdminGenerateLicensesDto {
   duration_days?: number;
 
   @ApiPropertyOptional({
-    description: 'Optional fixed ISO-8601 expiry timestamp instead of activation-based countdown',
+    description:
+      'Optional fixed ISO-8601 expiry timestamp instead of activation-based countdown',
   })
   @IsOptional()
   @IsISO8601()
   expires_at?: string;
+
+  @ApiPropertyOptional({ description: 'Optional initial Cloud Workspace name' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
+  workspace_name?: string;
 
   @ApiPropertyOptional()
   @IsOptional()
@@ -157,12 +204,43 @@ export class AdminUpdateLicenseDto {
   @IsEnum(StudioLicensePlan)
   plan?: StudioLicensePlan;
 
+  @ApiPropertyOptional({ description: 'Toggle Admin flag on this license' })
+  @IsOptional()
+  @IsBoolean()
+  is_admin?: boolean;
+
+  @ApiPropertyOptional({
+    description: 'Expand or adjust max seats (including owner)',
+    minimum: 1,
+    maximum: 500,
+  })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(500)
+  max_seats?: number;
+
+  @ApiPropertyOptional({
+    description: 'Update cloud storage limit in GB',
+    minimum: 0,
+    maximum: 10000,
+  })
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0)
+  @Max(10000)
+  cloud_storage_limit_gb?: number;
+
   @ApiPropertyOptional({ description: 'New ISO-8601 expiry timestamp' })
   @IsOptional()
   @IsISO8601()
   expires_at?: string;
 
-  @ApiPropertyOptional({ description: 'Set true to clear expires_at (e.g. upgrade to LIFETIME)' })
+  @ApiPropertyOptional({
+    description: 'Set true to clear expires_at (e.g. upgrade to LIFETIME)',
+  })
   @IsOptional()
   @IsBoolean()
   clear_expiry?: boolean;
@@ -170,8 +248,26 @@ export class AdminUpdateLicenseDto {
   @ApiPropertyOptional()
   @IsOptional()
   @IsString()
+  @MaxLength(200)
+  customer_name?: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsEmail()
+  customer_email?: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
   @MaxLength(1000)
   note?: string;
+
+  @ApiPropertyOptional({
+    description: 'Remote dynamic threads_config JSON pushed on next verify',
+  })
+  @IsOptional()
+  @IsObject()
+  threads_config?: Record<string, unknown>;
 }
 
 export class AdminListLicensesQueryDto {
@@ -185,7 +281,24 @@ export class AdminListLicensesQueryDto {
   @IsEnum(StudioLicenseStatus)
   status?: StudioLicenseStatus;
 
-  @ApiPropertyOptional({ description: 'Filter by key, customer name, email, or HWID' })
+  @ApiPropertyOptional({ description: 'Filter by admin flag ("true"|"false")' })
+  @IsOptional()
+  @IsString()
+  is_admin?: string;
+
+  @ApiPropertyOptional({ enum: StudioTeamRole })
+  @IsOptional()
+  @IsEnum(StudioTeamRole)
+  team_role?: StudioTeamRole;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  workspace_id?: string;
+
+  @ApiPropertyOptional({
+    description: 'Filter by key, customer name, email, member label, or HWID',
+  })
   @IsOptional()
   @IsString()
   @MaxLength(128)
@@ -198,13 +311,46 @@ export class AdminListLicensesQueryDto {
   @Min(1)
   page?: number;
 
-  @ApiPropertyOptional({ default: 20 })
+  @ApiPropertyOptional({ default: 25 })
   @IsOptional()
   @Type(() => Number)
   @IsInt()
   @Min(1)
   @Max(100)
   pageSize?: number;
+}
+
+export class AdminListWorkspacesQueryDto {
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  search?: string;
+
+  @ApiPropertyOptional({ default: 1 })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  page?: number;
+
+  @ApiPropertyOptional({ default: 25 })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(100)
+  pageSize?: number;
+}
+
+export class AdminWorkspaceObjectsQueryDto {
+  @ApiPropertyOptional({
+    enum: ['all', 'preset', 'project', 'media', 'preview'],
+    default: 'all',
+  })
+  @IsOptional()
+  @IsIn(['all', 'preset', 'project', 'media', 'preview'])
+  type?: 'all' | 'preset' | 'project' | 'media' | 'preview';
 }
 
 export type StudioLicenseErrorCode =
@@ -215,7 +361,8 @@ export type StudioLicenseErrorCode =
   | 'SUSPENDED'
   | 'HWID_MISMATCH'
   | 'RESET_NOT_ALLOWED_FOR_PLAN'
-  | 'RESET_QUOTA_EXCEEDED';
+  | 'RESET_QUOTA_EXCEEDED'
+  | 'PARENT_LICENSE_INACTIVE';
 
 export interface StudioLicenseVerifyResponse {
   valid: boolean;
@@ -232,4 +379,14 @@ export interface StudioLicenseVerifyResponse {
   message: string;
   hwid_reset: HwidResetQuotaEvaluation | null;
   threads_config: Record<string, unknown> | null;
+  is_admin: boolean;
+  team_role: 'none' | 'owner' | 'member';
+  workspace_id: string | null;
+  workspace_name: string | null;
+  max_seats: number;
+  used_seats: number;
+  cloud_storage_limit_bytes: number;
+  cloud_storage_used_bytes: number;
+  member_label: string | null;
+  parent_license_masked: string | null;
 }

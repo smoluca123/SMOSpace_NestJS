@@ -1,7 +1,11 @@
 import { StudioLicensePlan } from '@prisma/client';
 import {
   evaluateHwidResetQuota,
+  gbToBytesBigInt,
   generateFormattedLicenseKey,
+  generateMemberLicenseKey,
+  generateShareToken,
+  isTeamPlan,
 } from './studio-license.policy';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -19,13 +23,11 @@ describe('studio-license.policy', () => {
   });
 
   it('allows LIFETIME plan 1 reset per 60 days and calculates next_reset_at accurately', () => {
-    // 0 resets so far -> allowed
     const fresh = evaluateHwidResetQuota(StudioLicensePlan.LIFETIME, [], now);
     expect(fresh.allowed).toBe(true);
     expect(fresh.can_reset_now).toBe(true);
     expect(fresh.remaining).toBe(1);
 
-    // 1 reset 20 days ago -> blocked until +60d from that reset
     const twentyDaysAgo = new Date(now.getTime() - 20 * DAY_MS);
     const exhausted = evaluateHwidResetQuota(
       StudioLicensePlan.LIFETIME,
@@ -39,7 +41,6 @@ describe('studio-license.policy', () => {
       new Date(twentyDaysAgo.getTime() + 60 * DAY_MS).toISOString(),
     );
 
-    // 1 reset 61 days ago -> window rolled over, allowed again
     const sixtyOneDaysAgo = new Date(now.getTime() - 61 * DAY_MS);
     const renewed = evaluateHwidResetQuota(
       StudioLicensePlan.LIFETIME,
@@ -71,13 +72,37 @@ describe('studio-license.policy', () => {
     expect(afterTwo.can_reset_now).toBe(false);
     expect(afterTwo.used_in_window).toBe(2);
     expect(afterTwo.remaining).toBe(0);
-    // Next reset opens 180 days after the older of the 2 resets (d1).
     expect(afterTwo.next_reset_at).toBe(
       new Date(d1.getTime() + 180 * DAY_MS).toISOString(),
     );
   });
 
-  it('generates formatted keys with plan-specific prefixes', () => {
+  it('grants unlimited HWID resets for Admin licenses regardless of plan', () => {
+    const adminQuota = evaluateHwidResetQuota(
+      StudioLicensePlan.MONTHLY,
+      [now, now, now],
+      now,
+      true,
+    );
+    expect(adminQuota.allowed).toBe(true);
+    expect(adminQuota.can_reset_now).toBe(true);
+    expect(adminQuota.unlimited).toBe(true);
+  });
+
+  it('supports TEAM and ENTERPRISE policies and formatted key prefixes', () => {
+    expect(isTeamPlan(StudioLicensePlan.TEAM)).toBe(true);
+    expect(isTeamPlan(StudioLicensePlan.ENTERPRISE)).toBe(true);
+    expect(isTeamPlan(StudioLicensePlan.LIFETIME)).toBe(false);
+
+    const entQuota = evaluateHwidResetQuota(
+      StudioLicensePlan.ENTERPRISE,
+      [],
+      now,
+    );
+    expect(entQuota.allowed).toBe(true);
+    expect(entQuota.limit).toBe(4);
+    expect(entQuota.window_days).toBe(180);
+
     expect(generateFormattedLicenseKey(StudioLicensePlan.MONTHLY)).toMatch(
       /^TS-1MON-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$/,
     );
@@ -87,5 +112,19 @@ describe('studio-license.policy', () => {
     expect(generateFormattedLicenseKey(StudioLicensePlan.LIFETIME)).toMatch(
       /^TS-LIFE-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$/,
     );
+    expect(generateFormattedLicenseKey(StudioLicensePlan.TEAM)).toMatch(
+      /^TS-TEAM-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$/,
+    );
+    expect(generateFormattedLicenseKey(StudioLicensePlan.ENTERPRISE)).toMatch(
+      /^TS-ENTP-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$/,
+    );
+    expect(
+      generateFormattedLicenseKey(StudioLicensePlan.LIFETIME, true),
+    ).toMatch(/^TS-ADMN-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$/);
+    expect(generateMemberLicenseKey()).toMatch(
+      /^TS-MEMB-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$/,
+    );
+    expect(generateShareToken().length).toBeGreaterThanOrEqual(12);
+    expect(gbToBytesBigInt(2.5)).toBe(BigInt(2684354560));
   });
 });

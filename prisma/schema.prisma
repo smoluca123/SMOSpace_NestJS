@@ -640,13 +640,15 @@ model StoryView {
 }
 
 // ============================================================================
-// Threads Studio Desktop License & HWID Management
+// Threads Studio Desktop License, Team Seats, Cloud Storage & Preview Management
 // ============================================================================
 
 enum StudioLicensePlan {
   MONTHLY
   SIX_MONTH
   LIFETIME
+  TEAM
+  ENTERPRISE
 }
 
 enum StudioLicenseStatus {
@@ -658,35 +660,73 @@ enum StudioLicenseStatus {
 enum StudioHwidResetActor {
   USER
   SUPPORT
+  TEAM_OWNER
+}
+
+enum StudioTeamRole {
+  NONE
+  OWNER
+  MEMBER
+}
+
+enum StudioCloudObjectStatus {
+  PENDING
+  READY
+  DELETED
+}
+
+enum StudioCloudMediaCategory {
+  BACKGROUND_VIDEO
+  MEME_VIDEO
+  BGM_AUDIO
 }
 
 model StudioLicense {
-  id             String              @id @default(uuid())
-  licenseKey     String              @unique @map("license_key")
-  plan           StudioLicensePlan   @default(MONTHLY)
-  status         StudioLicenseStatus @default(ACTIVE)
-  hwid           String?             @map("hwid")
-  hwidBoundAt    DateTime?           @map("hwid_bound_at")
-  activatedAt    DateTime?           @map("activated_at")
-  expiresAt      DateTime?           @map("expires_at")
-  durationDays   Int?                @map("duration_days")
-  customerName   String?             @map("customer_name")
-  customerEmail  String?             @map("customer_email")
-  note           String?             @db.Text
-  lastVerifiedAt DateTime?           @map("last_verified_at")
-  lastAppVersion String?             @map("last_app_version")
-  lastPlatform   String?             @map("last_platform")
-  lastIp         String?             @map("last_ip")
-  metadata       Json?
-  createdAt      DateTime            @default(now()) @map("created_at")
-  updatedAt      DateTime            @updatedAt @map("updated_at")
+  id                     String              @id @default(uuid())
+  licenseKey             String              @unique @map("license_key")
+  plan                   StudioLicensePlan   @default(MONTHLY)
+  status                 StudioLicenseStatus @default(ACTIVE)
+  hwid                   String?             @map("hwid")
+  hwidBoundAt            DateTime?           @map("hwid_bound_at")
+  activatedAt            DateTime?           @map("activated_at")
+  expiresAt              DateTime?           @map("expires_at")
+  durationDays           Int?                @map("duration_days")
+  customerName           String?             @map("customer_name")
+  customerEmail          String?             @map("customer_email")
+  note                   String?             @db.Text
+  lastVerifiedAt         DateTime?           @map("last_verified_at")
+  lastAppVersion         String?             @map("last_app_version")
+  lastPlatform           String?             @map("last_platform")
+  lastIp                 String?             @map("last_ip")
+  metadata               Json?
+  isAdmin                Boolean             @default(false) @map("is_admin")
+  teamRole               StudioTeamRole      @default(NONE) @map("team_role")
+  maxSeats               Int                 @default(1) @map("max_seats")
+  parentLicenseId        String?             @map("parent_license_id")
+  memberLabel            String?             @map("member_label")
+  workspaceId            String?             @map("workspace_id")
+  cloudStorageLimitBytes BigInt              @default(5368709120) @map("cloud_storage_limit_bytes")
+  createdAt              DateTime            @default(now()) @map("created_at")
+  updatedAt              DateTime            @updatedAt @map("updated_at")
 
-  hwidResetLogs StudioLicenseHwidResetLog[]
-  verifyLogs    StudioLicenseVerifyLog[]
+  parentLicense  StudioLicense?        @relation("TeamHierarchy", fields: [parentLicenseId], references: [id], onDelete: SetNull)
+  memberLicenses StudioLicense[]       @relation("TeamHierarchy")
+  workspace      StudioCloudWorkspace? @relation("WorkspaceMembers", fields: [workspaceId], references: [id], onDelete: SetNull)
+  ownedWorkspace StudioCloudWorkspace? @relation("WorkspaceOwner")
+
+  hwidResetLogs        StudioLicenseHwidResetLog[]
+  verifyLogs           StudioLicenseVerifyLog[]
+  createdPresets       StudioCloudPreset[]       @relation("PresetCreatedBy")
+  createdProjects      StudioCloudProject[]      @relation("ProjectCreatedBy")
+  createdMediaAssets   StudioCloudMediaAsset[]   @relation("MediaCreatedBy")
+  createdPreviewVideos StudioCloudPreviewVideo[] @relation("PreviewCreatedBy")
 
   @@index([status, plan])
   @@index([hwid])
   @@index([expiresAt])
+  @@index([parentLicenseId])
+  @@index([workspaceId])
+  @@index([isAdmin])
   @@map("studio_licenses")
 }
 
@@ -723,4 +763,133 @@ model StudioLicenseVerifyLog {
   @@index([licenseId, createdAt])
   @@index([hwid, createdAt])
   @@map("studio_license_verify_logs")
+}
+
+model StudioCloudWorkspace {
+  id                String   @id @default(uuid())
+  name              String   @default("Default Workspace")
+  ownerLicenseId    String   @unique @map("owner_license_id")
+  storageLimitBytes BigInt   @default(5368709120) @map("storage_limit_bytes")
+  storageUsedBytes  BigInt   @default(0) @map("storage_used_bytes")
+  maxSeats          Int      @default(1) @map("max_seats")
+  createdAt         DateTime @default(now()) @map("created_at")
+  updatedAt         DateTime @updatedAt @map("updated_at")
+
+  ownerLicense  StudioLicense             @relation("WorkspaceOwner", fields: [ownerLicenseId], references: [id], onDelete: Cascade)
+  members       StudioLicense[]           @relation("WorkspaceMembers")
+  presets       StudioCloudPreset[]
+  projects      StudioCloudProject[]
+  mediaAssets   StudioCloudMediaAsset[]
+  previewVideos StudioCloudPreviewVideo[]
+
+  @@map("studio_cloud_workspaces")
+}
+
+model StudioCloudPreset {
+  id                 String   @id @default(uuid())
+  workspaceId        String   @map("workspace_id")
+  name               String
+  configJson         Json     @map("config_json")
+  cloudRefsJson      Json?    @map("cloud_refs_json")
+  storageKey         String?  @map("storage_key")
+  sizeBytes          BigInt   @default(0) @map("size_bytes")
+  checksumSha256     String   @map("checksum_sha256")
+  version            Int      @default(1)
+  createdByLicenseId String?  @map("created_by_license_id")
+  createdByLabel     String?  @map("created_by_label")
+  createdAt          DateTime @default(now()) @map("created_at")
+  updatedAt          DateTime @updatedAt @map("updated_at")
+
+  workspace        StudioCloudWorkspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  createdByLicense StudioLicense?       @relation("PresetCreatedBy", fields: [createdByLicenseId], references: [id], onDelete: SetNull)
+
+  @@index([workspaceId, updatedAt])
+  @@map("studio_cloud_presets")
+}
+
+model StudioCloudProject {
+  id                  String                  @id @default(uuid())
+  workspaceId         String                  @map("workspace_id")
+  name                String
+  sourceUrl           String?                 @map("source_url") @db.Text
+  postCode            String?                 @map("post_code")
+  boxCount            Int                     @default(0) @map("box_count")
+  bundleExternalMedia Boolean                 @default(false) @map("bundle_external_media")
+  storageKey          String                  @unique @map("storage_key")
+  sizeBytes           BigInt                  @default(0) @map("size_bytes")
+  checksumSha256      String                  @map("checksum_sha256")
+  version             Int                     @default(1)
+  schemaVersion       Int                     @default(1) @map("schema_version")
+  status              StudioCloudObjectStatus @default(PENDING)
+  createdByLicenseId  String?                 @map("created_by_license_id")
+  createdByLabel      String?                 @map("created_by_label")
+  createdAt           DateTime                @default(now()) @map("created_at")
+  updatedAt           DateTime                @updatedAt @map("updated_at")
+
+  workspace        StudioCloudWorkspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  createdByLicense StudioLicense?       @relation("ProjectCreatedBy", fields: [createdByLicenseId], references: [id], onDelete: SetNull)
+
+  @@index([workspaceId, status, updatedAt])
+  @@map("studio_cloud_projects")
+}
+
+model StudioCloudMediaAsset {
+  id                 String                   @id @default(uuid())
+  workspaceId        String                   @map("workspace_id")
+  category           StudioCloudMediaCategory
+  title              String
+  fileName           String                   @map("file_name")
+  folderTag          String                   @default("") @map("folder_tag")
+  mimeType           String                   @map("mime_type")
+  storageKey         String                   @unique @map("storage_key")
+  thumbnailKey       String?                  @map("thumbnail_key")
+  sizeBytes          BigInt                   @default(0) @map("size_bytes")
+  thumbnailSizeBytes BigInt                   @default(0) @map("thumbnail_size_bytes")
+  durationSec        Float?                   @map("duration_sec")
+  width              Int?
+  height             Int?
+  hasAudio           Boolean                  @default(false) @map("has_audio")
+  checksumSha256     String                   @map("checksum_sha256")
+  status             StudioCloudObjectStatus  @default(PENDING)
+  createdByLicenseId String?                  @map("created_by_license_id")
+  createdByLabel     String?                  @map("created_by_label")
+  createdAt          DateTime                 @default(now()) @map("created_at")
+  updatedAt          DateTime                 @updatedAt @map("updated_at")
+
+  workspace        StudioCloudWorkspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  createdByLicense StudioLicense?       @relation("MediaCreatedBy", fields: [createdByLicenseId], references: [id], onDelete: SetNull)
+
+  @@index([workspaceId, category, status, createdAt])
+  @@index([workspaceId, category, checksumSha256])
+  @@map("studio_cloud_media_assets")
+}
+
+model StudioCloudPreviewVideo {
+  id                 String                  @id @default(uuid())
+  workspaceId        String                  @map("workspace_id")
+  shareToken         String                  @unique @map("share_token")
+  title              String
+  postCode           String?                 @map("post_code")
+  aspectRatio        String                  @default("9:16") @map("aspect_ratio")
+  resolution         String                  @default("720x1280")
+  fps                Int                     @default(30)
+  durationSec        Float                   @default(0) @map("duration_sec")
+  storageKey         String                  @unique @map("storage_key")
+  thumbnailKey       String?                 @map("thumbnail_key")
+  sizeBytes          BigInt                  @default(0) @map("size_bytes")
+  thumbnailSizeBytes BigInt                  @default(0) @map("thumbnail_size_bytes")
+  status             StudioCloudObjectStatus @default(PENDING)
+  isPublic           Boolean                 @default(true) @map("is_public")
+  viewCount          Int                     @default(0) @map("view_count")
+  expiresAt          DateTime?               @map("expires_at")
+  createdByLicenseId String?                 @map("created_by_license_id")
+  createdByLabel     String?                 @map("created_by_label")
+  createdAt          DateTime                @default(now()) @map("created_at")
+  updatedAt          DateTime                @updatedAt @map("updated_at")
+
+  workspace        StudioCloudWorkspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  createdByLicense StudioLicense?       @relation("PreviewCreatedBy", fields: [createdByLicenseId], references: [id], onDelete: SetNull)
+
+  @@index([workspaceId, status, createdAt])
+  @@map("studio_cloud_preview_videos")
 }
