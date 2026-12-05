@@ -4,6 +4,7 @@ import { StudioLicenseAdminGuard } from 'src/resources/studio-license/guards/stu
 import { StudioLicenseAuthGuard } from 'src/resources/studio-license/guards/studio-license-auth.guard';
 import { StorjS3Service } from 'src/resources/studio-license/storj-s3.service';
 import { StudioAdminService } from 'src/resources/studio-license/studio-admin.service';
+import { StudioCloudFolderService } from 'src/resources/studio-license/studio-cloud-folder.service';
 import { StudioCloudController } from 'src/resources/studio-license/studio-cloud.controller';
 import { StudioCloudService } from 'src/resources/studio-license/studio-cloud.service';
 import { StudioLicenseController } from 'src/resources/studio-license/studio-license.controller';
@@ -24,6 +25,7 @@ import { StudioTeamService } from 'src/resources/studio-license/studio-team.serv
     StorjS3Service,
     StudioLicenseService,
     StudioTeamService,
+    StudioCloudFolderService,
     StudioCloudService,
     StudioAdminService,
     StudioLicenseAdminGuard,
@@ -32,6 +34,7 @@ import { StudioTeamService } from 'src/resources/studio-license/studio-team.serv
   exports: [
     StudioLicenseService,
     StudioTeamService,
+    StudioCloudFolderService,
     StudioCloudService,
     StorjS3Service,
   ],

@@ -14,20 +14,32 @@ import {
 } from '@nestjs/common';
 import { ApiHeader, ApiOperation, ApiTags } from '@nestjs/swagger';
 import {
+  AbortMultipartUploadDto,
   CommitCloudMediaUploadDto,
+  CommitCloudPreviewUploadDto,
   CommitCloudProjectUploadDto,
+  CreateCloudFolderDto,
   InitCloudMediaUploadDto,
   InitCloudPreviewUploadDto,
   InitCloudProjectUploadDto,
+  ListCloudFoldersQueryDto,
   ListCloudMediaQueryDto,
+  ListCloudPresetsQueryDto,
+  ListCloudPreviewsQueryDto,
+  ListCloudProjectsQueryDto,
+  MoveCloudItemsDto,
+  PatchCloudFolderDto,
   PatchCloudMediaDto,
+  PatchCloudPresetDto,
   PatchCloudPreviewDto,
+  PatchCloudProjectDto,
   UpsertCloudPresetDto,
 } from 'src/resources/studio-license/dto/studio-cloud.dto';
 import {
   StudioAuthenticatedRequest,
   StudioLicenseAuthGuard,
 } from 'src/resources/studio-license/guards/studio-license-auth.guard';
+import { StudioCloudFolderService } from 'src/resources/studio-license/studio-cloud-folder.service';
 import { StudioCloudService } from 'src/resources/studio-license/studio-cloud.service';
 
 @ApiTags('Threads Studio Cloud Storage & Preview')
@@ -44,7 +56,10 @@ import { StudioCloudService } from 'src/resources/studio-license/studio-cloud.se
 @Controller('studio-license/cloud')
 @UseGuards(StudioLicenseAuthGuard)
 export class StudioCloudController {
-  constructor(private readonly cloudService: StudioCloudService) {}
+  constructor(
+    private readonly cloudService: StudioCloudService,
+    private readonly folderService: StudioCloudFolderService,
+  ) {}
 
   @Get('quota')
   @ApiOperation({ summary: 'Get Cloud Workspace storage quota and breakdown' })
@@ -58,12 +73,148 @@ export class StudioCloudController {
     };
   }
 
+  // ---- Workspace Uploaders Directory (Filter by License) ----
+
+  @Get('uploaders')
+  @ApiOperation({
+    summary:
+      'List all licenses contributing to this Cloud Workspace for uploader filtering',
+  })
+  async listUploaders(@Req() req: StudioAuthenticatedRequest) {
+    const data = await this.folderService.listUploaders(req.studioContext!);
+    return {
+      message: 'Cloud workspace uploaders fetched successfully',
+      data,
+      statusCode: HttpStatus.OK,
+      date: new Date(),
+    };
+  }
+
+  // ---- Hierarchical Cloud Folders & Batch Move ----
+
+  @Get('folders')
+  @ApiOperation({ summary: 'List Cloud folders in workspace (by scope)' })
+  async listFolders(
+    @Req() req: StudioAuthenticatedRequest,
+    @Query() query: ListCloudFoldersQueryDto,
+  ) {
+    const data = await this.folderService.listFolders(
+      req.studioContext!,
+      query.scope,
+    );
+    return {
+      message: 'Cloud folders fetched successfully',
+      data,
+      statusCode: HttpStatus.OK,
+      date: new Date(),
+    };
+  }
+
+  @Post('folders')
+  @ApiOperation({ summary: 'Create a new Cloud folder' })
+  async createFolder(
+    @Req() req: StudioAuthenticatedRequest,
+    @Body() dto: CreateCloudFolderDto,
+  ) {
+    const data = await this.folderService.createFolder(req.studioContext!, dto);
+    return {
+      message: 'Cloud folder created successfully',
+      data,
+      statusCode: HttpStatus.CREATED,
+      date: new Date(),
+    };
+  }
+
+  @Patch('folders/:id')
+  @ApiOperation({ summary: 'Rename or move a Cloud folder' })
+  async patchFolder(
+    @Req() req: StudioAuthenticatedRequest,
+    @Param('id') id: string,
+    @Body() dto: PatchCloudFolderDto,
+  ) {
+    const data = await this.folderService.patchFolder(
+      req.studioContext!,
+      id,
+      dto,
+    );
+    return {
+      message: 'Cloud folder updated successfully',
+      data,
+      statusCode: HttpStatus.OK,
+      date: new Date(),
+    };
+  }
+
+  @Delete('folders/:id')
+  @ApiOperation({
+    summary:
+      'Delete a Cloud folder (safely moves contained items to parent/root)',
+  })
+  async deleteFolder(
+    @Req() req: StudioAuthenticatedRequest,
+    @Param('id') id: string,
+  ) {
+    const data = await this.folderService.deleteFolder(req.studioContext!, id);
+    return {
+      message: 'Cloud folder deleted successfully',
+      data,
+      statusCode: HttpStatus.OK,
+      date: new Date(),
+    };
+  }
+
+  @Post('items/move')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Batch move presets, projects, media, or previews into a folder',
+  })
+  async moveItems(
+    @Req() req: StudioAuthenticatedRequest,
+    @Body() dto: MoveCloudItemsDto,
+  ) {
+    const data = await this.folderService.moveItems(req.studioContext!, dto);
+    return {
+      message: 'Cloud items moved successfully',
+      data,
+      statusCode: HttpStatus.OK,
+      date: new Date(),
+    };
+  }
+
+  @Post('uploads/abort-multipart')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary:
+      'Abort an incomplete Storj S3 multipart upload and clean up PENDING DB row',
+  })
+  async abortMultipart(
+    @Req() req: StudioAuthenticatedRequest,
+    @Body() dto: AbortMultipartUploadDto,
+  ) {
+    const data = await this.cloudService.abortMultipartUpload(
+      req.studioContext!,
+      dto,
+    );
+    return {
+      message: 'Multipart upload aborted',
+      data,
+      statusCode: HttpStatus.OK,
+      date: new Date(),
+    };
+  }
+
   // ---- Presets ----
 
   @Get('presets')
-  @ApiOperation({ summary: 'List all Cloud Presets in workspace' })
-  async listPresets(@Req() req: StudioAuthenticatedRequest) {
-    const data = await this.cloudService.listPresets(req.studioContext!);
+  @ApiOperation({
+    summary:
+      'List Cloud Presets with folder, search, uploader and sort filters',
+  })
+  async listPresets(
+    @Req() req: StudioAuthenticatedRequest,
+    @Query() query: ListCloudPresetsQueryDto,
+  ) {
+    const data = await this.cloudService.listPresets(req.studioContext!, query);
     return {
       message: 'Cloud presets fetched successfully',
       data,
@@ -88,6 +239,26 @@ export class StudioCloudController {
     };
   }
 
+  @Patch('presets/:id')
+  @ApiOperation({ summary: 'Rename or move a Cloud Preset' })
+  async patchPreset(
+    @Req() req: StudioAuthenticatedRequest,
+    @Param('id') id: string,
+    @Body() dto: PatchCloudPresetDto,
+  ) {
+    const data = await this.cloudService.patchPreset(
+      req.studioContext!,
+      id,
+      dto,
+    );
+    return {
+      message: 'Cloud preset updated successfully',
+      data,
+      statusCode: HttpStatus.OK,
+      date: new Date(),
+    };
+  }
+
   @Delete('presets/:id')
   @ApiOperation({ summary: 'Delete a Cloud Preset' })
   async deletePreset(
@@ -106,9 +277,18 @@ export class StudioCloudController {
   // ---- Projects (.tsproj) ----
 
   @Get('projects')
-  @ApiOperation({ summary: 'List all Cloud Projects (.tsproj) in workspace' })
-  async listProjects(@Req() req: StudioAuthenticatedRequest) {
-    const data = await this.cloudService.listProjects(req.studioContext!);
+  @ApiOperation({
+    summary:
+      'List Cloud Projects (.tsproj) with folder, search, uploader and sort filters',
+  })
+  async listProjects(
+    @Req() req: StudioAuthenticatedRequest,
+    @Query() query: ListCloudProjectsQueryDto,
+  ) {
+    const data = await this.cloudService.listProjects(
+      req.studioContext!,
+      query,
+    );
     return {
       message: 'Cloud projects fetched successfully',
       data,
@@ -120,7 +300,8 @@ export class StudioCloudController {
   @Post('projects/init-upload')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
-    summary: 'Initialize presigned upload for a .tsproj archive',
+    summary:
+      'Initialize direct-to-Storj presigned single or multipart upload for a .tsproj archive',
   })
   async initProjectUpload(
     @Req() req: StudioAuthenticatedRequest,
@@ -153,6 +334,26 @@ export class StudioCloudController {
     );
     return {
       message: 'Project committed successfully',
+      data,
+      statusCode: HttpStatus.OK,
+      date: new Date(),
+    };
+  }
+
+  @Patch('projects/:id')
+  @ApiOperation({ summary: 'Rename or move a Cloud Project' })
+  async patchProject(
+    @Req() req: StudioAuthenticatedRequest,
+    @Param('id') id: string,
+    @Body() dto: PatchCloudProjectDto,
+  ) {
+    const data = await this.cloudService.patchProject(
+      req.studioContext!,
+      id,
+      dto,
+    );
+    return {
+      message: 'Cloud project updated successfully',
       data,
       statusCode: HttpStatus.OK,
       date: new Date(),
@@ -197,7 +398,10 @@ export class StudioCloudController {
   // ---- Media Assets (Backgrounds, Memes, BGM) ----
 
   @Get('media')
-  @ApiOperation({ summary: 'List Cloud Media Assets in workspace' })
+  @ApiOperation({
+    summary:
+      'List Cloud Media Assets with folder, search, uploader, file type and sort filters',
+  })
   async listMedia(
     @Req() req: StudioAuthenticatedRequest,
     @Query() query: ListCloudMediaQueryDto,
@@ -215,7 +419,7 @@ export class StudioCloudController {
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
     summary:
-      'Initialize presigned upload for background video, meme, or BGM audio (with SHA-256 deduplication)',
+      'Initialize direct-to-Storj presigned single or multipart upload for media (with SHA-256 deduplication)',
   })
   async initMediaUpload(
     @Req() req: StudioAuthenticatedRequest,
@@ -275,7 +479,9 @@ export class StudioCloudController {
   }
 
   @Patch('media/:id')
-  @ApiOperation({ summary: 'Update media asset title or folder tag' })
+  @ApiOperation({
+    summary: 'Rename media title/filename, update folder tag, or move folder',
+  })
   async patchMedia(
     @Req() req: StudioAuthenticatedRequest,
     @Param('id') id: string,
@@ -312,9 +518,18 @@ export class StudioCloudController {
   // ---- Cloud Preview Videos (720p · 30fps) ----
 
   @Get('previews')
-  @ApiOperation({ summary: 'List Cloud Preview 720p 30fps upload history' })
-  async listPreviews(@Req() req: StudioAuthenticatedRequest) {
-    const data = await this.cloudService.listPreviews(req.studioContext!);
+  @ApiOperation({
+    summary:
+      'List Cloud Preview 720p 30fps history with folder, search, uploader, visibility and sort filters',
+  })
+  async listPreviews(
+    @Req() req: StudioAuthenticatedRequest,
+    @Query() query: ListCloudPreviewsQueryDto,
+  ) {
+    const data = await this.cloudService.listPreviews(
+      req.studioContext!,
+      query,
+    );
     return {
       message: 'Cloud previews fetched successfully',
       data,
@@ -326,7 +541,8 @@ export class StudioCloudController {
   @Post('previews/init-upload')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
-    summary: 'Initialize presigned upload for a 720p 30fps Cloud Preview video',
+    summary:
+      'Initialize direct-to-Storj presigned single or multipart upload for a 720p 30fps Cloud Preview video',
   })
   async initPreviewUpload(
     @Req() req: StudioAuthenticatedRequest,
@@ -352,10 +568,12 @@ export class StudioCloudController {
   async commitPreviewUpload(
     @Req() req: StudioAuthenticatedRequest,
     @Param('id') id: string,
+    @Body() dto: CommitCloudPreviewUploadDto,
   ) {
     const data = await this.cloudService.commitPreviewUpload(
       req.studioContext!,
       id,
+      dto,
     );
     return {
       message: 'Preview video committed successfully',
@@ -366,7 +584,9 @@ export class StudioCloudController {
   }
 
   @Patch('previews/:id')
-  @ApiOperation({ summary: 'Rename preview or toggle public link visibility' })
+  @ApiOperation({
+    summary: 'Rename preview, move folder, or toggle public link visibility',
+  })
   async patchPreview(
     @Req() req: StudioAuthenticatedRequest,
     @Param('id') id: string,

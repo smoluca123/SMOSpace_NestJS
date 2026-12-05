@@ -6,6 +6,7 @@ import {
 } from '@nestjs/common';
 import {
   Prisma,
+  StudioCloudFolderScope,
   StudioCloudMediaAsset,
   StudioCloudMediaCategory,
   StudioCloudObjectStatus,
@@ -17,14 +18,22 @@ import {
 import { createHash, randomUUID } from 'crypto';
 import { PrismaService } from 'src/prisma/prisma.service';
 import {
+  AbortMultipartUploadDto,
+  CloudSortBy,
   CommitCloudMediaUploadDto,
+  CommitCloudPreviewUploadDto,
   CommitCloudProjectUploadDto,
   InitCloudMediaUploadDto,
   InitCloudPreviewUploadDto,
   InitCloudProjectUploadDto,
   ListCloudMediaQueryDto,
+  ListCloudPresetsQueryDto,
+  ListCloudPreviewsQueryDto,
+  ListCloudProjectsQueryDto,
   PatchCloudMediaDto,
+  PatchCloudPresetDto,
   PatchCloudPreviewDto,
+  PatchCloudProjectDto,
   UpsertCloudPresetDto,
 } from 'src/resources/studio-license/dto/studio-cloud.dto';
 import {
@@ -34,11 +43,21 @@ import {
 } from 'src/resources/studio-license/guards/studio-license-auth.guard';
 import { StorjS3Service } from 'src/resources/studio-license/storj-s3.service';
 import {
+  mediaCategoryToFolderScope,
+  StudioCloudFolderService,
+} from 'src/resources/studio-license/studio-cloud-folder.service';
+import {
   formatLicenseActorLabel,
   generateShareToken,
+  maskLicenseKey,
 } from 'src/resources/studio-license/studio-license.policy';
 
-const MULTIPART_THRESHOLD_BYTES = 50 * 1024 * 1024; // 50 MiB
+const MULTIPART_THRESHOLD_BYTES = 20 * 1024 * 1024; // 20 MiB
+
+type WithFolderAndLicense<T> = T & {
+  folder?: { id: string; name: string } | null;
+  createdByLicense?: { licenseKey: string } | null;
+};
 
 function sanitizeStorageFileName(raw: string, fallback = 'file.bin'): string {
   const cleaned = raw
@@ -60,12 +79,59 @@ function formatGb(bytes: bigint): string {
   return (Number(bytes) / (1024 * 1024 * 1024)).toFixed(2);
 }
 
+const ITEM_RELATIONS_INCLUDE = {
+  folder: { select: { id: true, name: true } },
+  createdByLicense: { select: { licenseKey: true } },
+} as const;
+
 @Injectable()
 export class StudioCloudService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly storj: StorjS3Service,
+    private readonly folderService: StudioCloudFolderService,
   ) {}
+
+  private resolveUploaderFilter(
+    ctx: StudioAuthContext,
+    raw?: string,
+  ): string | undefined {
+    const cleaned = raw?.trim();
+    if (!cleaned) return undefined;
+    if (cleaned === 'me') return ctx.license.id;
+    return cleaned;
+  }
+
+  private resolveFolderFilter(raw?: string): string | null | undefined {
+    const cleaned = raw?.trim();
+    if (!cleaned) return undefined;
+    return cleaned === 'root' ? null : cleaned;
+  }
+
+  private resolveSortOrder(
+    sortBy: CloudSortBy | undefined,
+    nameField: 'name' | 'title',
+    dateField: 'createdAt' | 'updatedAt',
+    allowViews = false,
+  ): Record<string, 'asc' | 'desc'> {
+    switch (sortBy) {
+      case 'oldest':
+        return { [dateField]: 'asc' };
+      case 'name_asc':
+        return { [nameField]: 'asc' };
+      case 'name_desc':
+        return { [nameField]: 'desc' };
+      case 'size_desc':
+        return { sizeBytes: 'desc' };
+      case 'size_asc':
+        return { sizeBytes: 'asc' };
+      case 'views_desc':
+        return allowViews ? { viewCount: 'desc' } : { [dateField]: 'desc' };
+      case 'newest':
+      default:
+        return { [dateField]: 'desc' };
+    }
+  }
 
   private assertQuotaAvailable(
     workspace: StudioCloudWorkspace,
@@ -110,7 +176,7 @@ export class StudioCloudService {
     });
   }
 
-  // ==================== QUOTA & BREAKDOWN ====================
+  // ==================== QUOTA & MULTIPART ABORT ====================
 
   async getQuota(ctx: StudioAuthContext) {
     const wsId = ctx.workspace.id;
@@ -203,11 +269,79 @@ export class StudioCloudService {
     };
   }
 
+  async abortMultipartUpload(
+    ctx: StudioAuthContext,
+    dto: AbortMultipartUploadDto,
+  ) {
+    const wsId = ctx.workspace.id;
+    const expectedPrefix = `workspaces/${wsId}/`;
+    if (!dto.storage_key.startsWith(expectedPrefix)) {
+      throw new BadRequestException('storage_key không thuộc Workspace này.');
+    }
+
+    if (dto.upload_id?.trim()) {
+      await this.storj.abortMultipartUploadSafe(
+        dto.storage_key,
+        dto.upload_id.trim(),
+      );
+    }
+
+    if (dto.item_type === 'project') {
+      const pending = await this.prisma.studioCloudProject.findFirst({
+        where: {
+          id: dto.object_id,
+          workspaceId: wsId,
+          status: StudioCloudObjectStatus.PENDING,
+        },
+      });
+      if (pending) {
+        await this.prisma.studioCloudProject.delete({
+          where: { id: pending.id },
+        });
+      }
+    } else if (dto.item_type === 'media') {
+      const pending = await this.prisma.studioCloudMediaAsset.findFirst({
+        where: {
+          id: dto.object_id,
+          workspaceId: wsId,
+          status: StudioCloudObjectStatus.PENDING,
+        },
+      });
+      if (pending) {
+        await this.storj.deleteObjectSafe(pending.thumbnailKey);
+        await this.prisma.studioCloudMediaAsset.delete({
+          where: { id: pending.id },
+        });
+      }
+    } else if (dto.item_type === 'preview') {
+      const pending = await this.prisma.studioCloudPreviewVideo.findFirst({
+        where: {
+          id: dto.object_id,
+          workspaceId: wsId,
+          status: StudioCloudObjectStatus.PENDING,
+        },
+      });
+      if (pending) {
+        await this.storj.deleteObjectSafe(pending.thumbnailKey);
+        await this.prisma.studioCloudPreviewVideo.delete({
+          where: { id: pending.id },
+        });
+      }
+    }
+
+    return { aborted: true };
+  }
+
   // ==================== CLOUD PRESETS ====================
 
-  private mapPreset(row: StudioCloudPreset, ctx: StudioAuthContext) {
+  private mapPreset(
+    row: WithFolderAndLicense<StudioCloudPreset>,
+    ctx: StudioAuthContext,
+  ) {
     return {
       id: row.id,
+      folder_id: row.folderId ?? null,
+      folder_name: row.folder?.name ?? null,
       name: row.name,
       config:
         row.configJson && typeof row.configJson === 'object'
@@ -220,17 +354,47 @@ export class StudioCloudService {
       size_bytes: Number(row.sizeBytes),
       checksum_sha256: row.checksumSha256,
       version: row.version,
+      created_by_license_id: row.createdByLicenseId ?? null,
       created_by_label: row.createdByLabel || '',
+      created_by_key_masked: row.createdByLicense?.licenseKey
+        ? maskLicenseKey(row.createdByLicense.licenseKey)
+        : null,
       can_delete: canMutateWorkspaceObject(ctx, row.createdByLicenseId),
       created_at: row.createdAt.toISOString(),
       updated_at: row.updatedAt.toISOString(),
     };
   }
 
-  async listPresets(ctx: StudioAuthContext) {
+  async listPresets(
+    ctx: StudioAuthContext,
+    query: ListCloudPresetsQueryDto = {},
+  ) {
+    const where: Prisma.StudioCloudPresetWhereInput = {
+      workspaceId: ctx.workspace.id,
+    };
+    const folderFilter = this.resolveFolderFilter(query.folder_id);
+    if (folderFilter !== undefined) {
+      where.folderId = folderFilter;
+    }
+    const uploaderId = this.resolveUploaderFilter(
+      ctx,
+      query.created_by_license_id,
+    );
+    if (uploaderId) {
+      where.createdByLicenseId = uploaderId;
+    }
+    if (query.q?.trim()) {
+      const term = query.q.trim();
+      where.OR = [
+        { name: { contains: term, mode: 'insensitive' } },
+        { createdByLabel: { contains: term, mode: 'insensitive' } },
+      ];
+    }
+
     const rows = await this.prisma.studioCloudPreset.findMany({
-      where: { workspaceId: ctx.workspace.id },
-      orderBy: { updatedAt: 'desc' },
+      where,
+      orderBy: this.resolveSortOrder(query.sort_by, 'name', 'updatedAt'),
+      include: ITEM_RELATIONS_INCLUDE,
     });
     return rows.map((row) => this.mapPreset(row, ctx));
   }
@@ -259,10 +423,19 @@ export class StudioCloudService {
       }
     }
 
+    let nextFolderId = existing?.folderId ?? null;
+    if (dto.folder_id !== undefined) {
+      const folder = await this.folderService.resolveAndValidateFolder(
+        wsId,
+        StudioCloudFolderScope.PRESET,
+        dto.folder_id,
+      );
+      nextFolderId = folder?.id ?? null;
+    }
+
     const presetId = existing?.id ?? randomUUID();
     const storageKey = `workspaces/${wsId}/presets/${presetId}.json`;
 
-    // Check quota before writing backup to Storj.
     const estimatedDelta =
       BigInt(serialized.byteLength) - (existing?.sizeBytes ?? BigInt(0));
     if (estimatedDelta > BigInt(0)) {
@@ -302,6 +475,7 @@ export class StudioCloudService {
             where: { id: existing.id },
             data: {
               name: dto.name.trim(),
+              folderId: nextFolderId,
               configJson: dto.config as Prisma.InputJsonValue,
               cloudRefsJson: dto.cloud_refs
                 ? (dto.cloud_refs as Prisma.InputJsonValue)
@@ -311,11 +485,13 @@ export class StudioCloudService {
               checksumSha256: computedChecksum,
               version: existing.version + 1,
             },
+            include: ITEM_RELATIONS_INCLUDE,
           })
         : await tx.studioCloudPreset.create({
             data: {
               id: presetId,
               workspaceId: wsId,
+              folderId: nextFolderId,
               name: dto.name.trim(),
               configJson: dto.config as Prisma.InputJsonValue,
               cloudRefsJson: dto.cloud_refs
@@ -328,6 +504,7 @@ export class StudioCloudService {
               createdByLicenseId: ctx.license.id,
               createdByLabel: actorLabel,
             },
+            include: ITEM_RELATIONS_INCLUDE,
           });
 
       return { saved: row, workspace: updatedWs };
@@ -338,6 +515,40 @@ export class StudioCloudService {
       storage_used_bytes: Number(workspace.storageUsedBytes),
       storage_limit_bytes: Number(workspace.storageLimitBytes),
     };
+  }
+
+  async patchPreset(
+    ctx: StudioAuthContext,
+    presetId: string,
+    dto: PatchCloudPresetDto,
+  ) {
+    const existing = await this.prisma.studioCloudPreset.findFirst({
+      where: { id: presetId, workspaceId: ctx.workspace.id },
+    });
+    if (!existing) {
+      throw new NotFoundException('Preset không tồn tại trên Cloud Workspace.');
+    }
+    assertCanMutateWorkspaceObject(ctx, existing.createdByLicenseId);
+
+    let nextFolderId = existing.folderId;
+    if (dto.folder_id !== undefined) {
+      const folder = await this.folderService.resolveAndValidateFolder(
+        ctx.workspace.id,
+        StudioCloudFolderScope.PRESET,
+        dto.folder_id,
+      );
+      nextFolderId = folder?.id ?? null;
+    }
+
+    const updated = await this.prisma.studioCloudPreset.update({
+      where: { id: existing.id },
+      data: {
+        name: dto.name !== undefined ? dto.name.trim() : existing.name,
+        folderId: nextFolderId,
+      },
+      include: ITEM_RELATIONS_INCLUDE,
+    });
+    return this.mapPreset(updated, ctx);
   }
 
   async deletePreset(ctx: StudioAuthContext, presetId: string) {
@@ -369,9 +580,14 @@ export class StudioCloudService {
 
   // ==================== CLOUD PROJECTS (.tsproj) ====================
 
-  private mapProject(row: StudioCloudProject, ctx: StudioAuthContext) {
+  private mapProject(
+    row: WithFolderAndLicense<StudioCloudProject>,
+    ctx: StudioAuthContext,
+  ) {
     return {
       id: row.id,
+      folder_id: row.folderId ?? null,
+      folder_name: row.folder?.name ?? null,
       name: row.name,
       source_url: row.sourceUrl,
       post_code: row.postCode,
@@ -381,20 +597,50 @@ export class StudioCloudService {
       checksum_sha256: row.checksumSha256,
       version: row.version,
       schema_version: row.schemaVersion,
+      created_by_license_id: row.createdByLicenseId ?? null,
       created_by_label: row.createdByLabel || '',
+      created_by_key_masked: row.createdByLicense?.licenseKey
+        ? maskLicenseKey(row.createdByLicense.licenseKey)
+        : null,
       can_delete: canMutateWorkspaceObject(ctx, row.createdByLicenseId),
       created_at: row.createdAt.toISOString(),
       updated_at: row.updatedAt.toISOString(),
     };
   }
 
-  async listProjects(ctx: StudioAuthContext) {
+  async listProjects(
+    ctx: StudioAuthContext,
+    query: ListCloudProjectsQueryDto = {},
+  ) {
+    const where: Prisma.StudioCloudProjectWhereInput = {
+      workspaceId: ctx.workspace.id,
+      status: StudioCloudObjectStatus.READY,
+    };
+    const folderFilter = this.resolveFolderFilter(query.folder_id);
+    if (folderFilter !== undefined) {
+      where.folderId = folderFilter;
+    }
+    const uploaderId = this.resolveUploaderFilter(
+      ctx,
+      query.created_by_license_id,
+    );
+    if (uploaderId) {
+      where.createdByLicenseId = uploaderId;
+    }
+    if (query.q?.trim()) {
+      const term = query.q.trim();
+      where.OR = [
+        { name: { contains: term, mode: 'insensitive' } },
+        { postCode: { contains: term, mode: 'insensitive' } },
+        { sourceUrl: { contains: term, mode: 'insensitive' } },
+        { createdByLabel: { contains: term, mode: 'insensitive' } },
+      ];
+    }
+
     const rows = await this.prisma.studioCloudProject.findMany({
-      where: {
-        workspaceId: ctx.workspace.id,
-        status: StudioCloudObjectStatus.READY,
-      },
-      orderBy: { updatedAt: 'desc' },
+      where,
+      orderBy: this.resolveSortOrder(query.sort_by, 'name', 'updatedAt'),
+      include: ITEM_RELATIONS_INCLUDE,
     });
     return rows.map((row) => this.mapProject(row, ctx));
   }
@@ -419,6 +665,12 @@ export class StudioCloudService {
       }
     }
 
+    const folder = await this.folderService.resolveAndValidateFolder(
+      wsId,
+      StudioCloudFolderScope.PROJECT,
+      dto.folder_id,
+    );
+
     const oldBytes =
       existing && existing.status === StudioCloudObjectStatus.READY
         ? existing.sizeBytes
@@ -437,6 +689,7 @@ export class StudioCloudService {
         data: {
           id: objectId,
           workspaceId: wsId,
+          folderId: folder?.id ?? null,
           name: dto.name.trim(),
           sourceUrl: dto.source_url?.trim() || null,
           postCode: dto.post_code?.trim() || null,
@@ -506,6 +759,16 @@ export class StudioCloudService {
       );
     }
 
+    let nextFolderId = project.folderId;
+    if (dto.folder_id !== undefined) {
+      const folder = await this.folderService.resolveAndValidateFolder(
+        wsId,
+        StudioCloudFolderScope.PROJECT,
+        dto.folder_id,
+      );
+      nextFolderId = folder?.id ?? null;
+    }
+
     if (dto.upload_id && dto.parts && dto.parts.length > 0) {
       await this.storj.completeMultipartUpload({
         key: dto.storage_key,
@@ -538,6 +801,7 @@ export class StudioCloudService {
           where: { id: project.id },
           data: {
             name: dto.name?.trim() || project.name,
+            folderId: nextFolderId,
             sourceUrl:
               dto.source_url !== undefined
                 ? dto.source_url?.trim() || null
@@ -556,6 +820,7 @@ export class StudioCloudService {
             version: dto.version ?? project.version,
             status: StudioCloudObjectStatus.READY,
           },
+          include: ITEM_RELATIONS_INCLUDE,
         });
         return { updated: row, workspace: ws };
       },
@@ -570,6 +835,46 @@ export class StudioCloudService {
       storage_used_bytes: Number(workspace.storageUsedBytes),
       storage_limit_bytes: Number(workspace.storageLimitBytes),
     };
+  }
+
+  async patchProject(
+    ctx: StudioAuthContext,
+    projectId: string,
+    dto: PatchCloudProjectDto,
+  ) {
+    const project = await this.prisma.studioCloudProject.findFirst({
+      where: {
+        id: projectId,
+        workspaceId: ctx.workspace.id,
+        status: StudioCloudObjectStatus.READY,
+      },
+    });
+    if (!project) {
+      throw new NotFoundException(
+        'Project không tồn tại trên Cloud Workspace.',
+      );
+    }
+    assertCanMutateWorkspaceObject(ctx, project.createdByLicenseId);
+
+    let nextFolderId = project.folderId;
+    if (dto.folder_id !== undefined) {
+      const folder = await this.folderService.resolveAndValidateFolder(
+        ctx.workspace.id,
+        StudioCloudFolderScope.PROJECT,
+        dto.folder_id,
+      );
+      nextFolderId = folder?.id ?? null;
+    }
+
+    const updated = await this.prisma.studioCloudProject.update({
+      where: { id: project.id },
+      data: {
+        name: dto.name !== undefined ? dto.name.trim() : project.name,
+        folderId: nextFolderId,
+      },
+      include: ITEM_RELATIONS_INCLUDE,
+    });
+    return this.mapProject(updated, ctx);
   }
 
   async getProjectDownloadUrl(ctx: StudioAuthContext, projectId: string) {
@@ -633,7 +938,10 @@ export class StudioCloudService {
 
   // ==================== CLOUD MEDIA ASSETS ====================
 
-  private async mapMedia(row: StudioCloudMediaAsset, ctx: StudioAuthContext) {
+  private async mapMedia(
+    row: WithFolderAndLicense<StudioCloudMediaAsset>,
+    ctx: StudioAuthContext,
+  ) {
     let thumbnailUrl: string | null = null;
     if (row.thumbnailKey && this.storj.isConfigured()) {
       try {
@@ -649,10 +957,12 @@ export class StudioCloudService {
 
     return {
       id: row.id,
+      folder_id: row.folderId ?? null,
+      folder_name: row.folder?.name ?? null,
       category: row.category,
       title: row.title,
       file_name: row.fileName,
-      folder_tag: row.folderTag,
+      folder_tag: row.folder?.name ?? row.folderTag,
       mime_type: row.mimeType,
       size_bytes: Number(row.sizeBytes),
       duration_sec: row.durationSec,
@@ -661,7 +971,11 @@ export class StudioCloudService {
       has_audio: row.hasAudio,
       checksum_sha256: row.checksumSha256,
       thumbnail_url: thumbnailUrl,
+      created_by_license_id: row.createdByLicenseId ?? null,
       created_by_label: row.createdByLabel || '',
+      created_by_key_masked: row.createdByLicense?.licenseKey
+        ? maskLicenseKey(row.createdByLicense.licenseKey)
+        : null,
       can_delete: canMutateWorkspaceObject(ctx, row.createdByLicenseId),
       created_at: row.createdAt.toISOString(),
       updated_at: row.updatedAt.toISOString(),
@@ -669,28 +983,71 @@ export class StudioCloudService {
   }
 
   async listMedia(ctx: StudioAuthContext, query: ListCloudMediaQueryDto) {
+    const andFilters: Prisma.StudioCloudMediaAssetWhereInput[] = [];
     const where: Prisma.StudioCloudMediaAssetWhereInput = {
       workspaceId: ctx.workspace.id,
       status: StudioCloudObjectStatus.READY,
     };
+
     if (query.category) {
       where.category = query.category;
+    }
+    const folderFilter = this.resolveFolderFilter(query.folder_id);
+    if (folderFilter !== undefined) {
+      where.folderId = folderFilter;
     }
     if (query.folder_tag?.trim()) {
       where.folderTag = query.folder_tag.trim();
     }
+
+    const uploaderId = this.resolveUploaderFilter(
+      ctx,
+      query.created_by_license_id,
+    );
+    if (uploaderId) {
+      where.createdByLicenseId = uploaderId;
+    }
+
+    if (query.file_type && query.file_type !== 'all') {
+      if (query.file_type === 'video') {
+        andFilters.push({ mimeType: { startsWith: 'video/' } });
+      } else if (query.file_type === 'gif') {
+        andFilters.push({
+          OR: [
+            { mimeType: 'image/gif' },
+            { fileName: { endsWith: '.gif', mode: 'insensitive' } },
+          ],
+        });
+      } else if (query.file_type === 'image') {
+        andFilters.push({
+          mimeType: { startsWith: 'image/' },
+          NOT: { mimeType: 'image/gif' },
+        });
+      } else if (query.file_type === 'audio') {
+        andFilters.push({ mimeType: { startsWith: 'audio/' } });
+      }
+    }
+
     if (query.q?.trim()) {
       const term = query.q.trim();
-      where.OR = [
-        { title: { contains: term, mode: 'insensitive' } },
-        { fileName: { contains: term, mode: 'insensitive' } },
-        { folderTag: { contains: term, mode: 'insensitive' } },
-      ];
+      andFilters.push({
+        OR: [
+          { title: { contains: term, mode: 'insensitive' } },
+          { fileName: { contains: term, mode: 'insensitive' } },
+          { folderTag: { contains: term, mode: 'insensitive' } },
+          { createdByLabel: { contains: term, mode: 'insensitive' } },
+        ],
+      });
+    }
+
+    if (andFilters.length > 0) {
+      where.AND = andFilters;
     }
 
     const rows = await this.prisma.studioCloudMediaAsset.findMany({
       where,
-      orderBy: { createdAt: 'desc' },
+      orderBy: this.resolveSortOrder(query.sort_by, 'title', 'createdAt'),
+      include: ITEM_RELATIONS_INCLUDE,
       take: 500,
     });
 
@@ -701,7 +1058,6 @@ export class StudioCloudService {
     const wsId = ctx.workspace.id;
     const checksum = dto.checksum_sha256.trim().toLowerCase();
 
-    // Workspace-level SHA-256 deduplication per category avoids wasting Storj space.
     const duplicate = await this.prisma.studioCloudMediaAsset.findFirst({
       where: {
         workspaceId: wsId,
@@ -709,6 +1065,7 @@ export class StudioCloudService {
         checksumSha256: checksum,
         status: StudioCloudObjectStatus.READY,
       },
+      include: ITEM_RELATIONS_INCLUDE,
     });
     if (duplicate) {
       return {
@@ -716,6 +1073,12 @@ export class StudioCloudService {
         existing_item: await this.mapMedia(duplicate, ctx),
       };
     }
+
+    const folder = await this.folderService.resolveAndValidateFolder(
+      wsId,
+      mediaCategoryToFolderScope(dto.category),
+      dto.folder_id,
+    );
 
     const workspace =
       (await this.prisma.studioCloudWorkspace.findUnique({
@@ -731,8 +1094,8 @@ export class StudioCloudService {
 
     const objectId = randomUUID();
     const safeName = sanitizeStorageFileName(dto.file_name, `${objectId}.bin`);
-    const folder = mediaCategoryFolder(dto.category);
-    const storageKey = `workspaces/${wsId}/media/${folder}/${objectId}_${safeName}`;
+    const folderSlug = mediaCategoryFolder(dto.category);
+    const storageKey = `workspaces/${wsId}/media/${folderSlug}/${objectId}_${safeName}`;
     const thumbnailKey = dto.has_thumbnail
       ? `workspaces/${wsId}/media/thumbs/${objectId}.jpg`
       : null;
@@ -741,10 +1104,11 @@ export class StudioCloudService {
       data: {
         id: objectId,
         workspaceId: wsId,
+        folderId: folder?.id ?? null,
         category: dto.category,
         title: dto.title.trim(),
         fileName: dto.file_name.trim(),
-        folderTag: (dto.folder_tag ?? '').trim(),
+        folderTag: folder?.name ?? (dto.folder_tag ?? '').trim(),
         mimeType: dto.mime_type.trim(),
         storageKey,
         thumbnailKey,
@@ -864,6 +1228,7 @@ export class StudioCloudService {
             thumbnailKey: verifiedThumbKey,
             status: StudioCloudObjectStatus.READY,
           },
+          include: ITEM_RELATIONS_INCLUDE,
         });
         return { updated: row, workspace: ws };
       },
@@ -883,6 +1248,7 @@ export class StudioCloudService {
         workspaceId: ctx.workspace.id,
         status: StudioCloudObjectStatus.READY,
       },
+      include: { folder: { select: { name: true } } },
     });
     if (!asset) {
       throw new NotFoundException('Tệp Media không tồn tại trên Cloud.');
@@ -897,7 +1263,7 @@ export class StudioCloudService {
       download_url: downloadUrl,
       category: asset.category,
       file_name: asset.fileName,
-      folder_tag: asset.folderTag,
+      folder_tag: asset.folder?.name ?? asset.folderTag,
       checksum_sha256: asset.checksumSha256,
       size_bytes: Number(asset.sizeBytes),
     };
@@ -920,15 +1286,34 @@ export class StudioCloudService {
     }
     assertCanMutateWorkspaceObject(ctx, asset.createdByLicenseId);
 
+    let nextFolderId = asset.folderId;
+    let nextFolderTag =
+      dto.folder_tag !== undefined ? dto.folder_tag.trim() : asset.folderTag;
+
+    if (dto.folder_id !== undefined) {
+      const folder = await this.folderService.resolveAndValidateFolder(
+        ctx.workspace.id,
+        mediaCategoryToFolderScope(asset.category),
+        dto.folder_id,
+      );
+      nextFolderId = folder?.id ?? null;
+      nextFolderTag = folder?.name ?? '';
+    }
+
+    let nextFileName = asset.fileName;
+    if (dto.file_name !== undefined && dto.file_name.trim()) {
+      nextFileName = dto.file_name.trim();
+    }
+
     const updated = await this.prisma.studioCloudMediaAsset.update({
       where: { id: asset.id },
       data: {
         title: dto.title !== undefined ? dto.title.trim() : asset.title,
-        folderTag:
-          dto.folder_tag !== undefined
-            ? dto.folder_tag.trim()
-            : asset.folderTag,
+        fileName: nextFileName,
+        folderId: nextFolderId,
+        folderTag: nextFolderTag,
       },
+      include: ITEM_RELATIONS_INCLUDE,
     });
 
     return this.mapMedia(updated, ctx);
@@ -968,7 +1353,7 @@ export class StudioCloudService {
   // ==================== CLOUD PREVIEW VIDEOS (720p · 30fps) ====================
 
   private async mapPreview(
-    row: StudioCloudPreviewVideo,
+    row: WithFolderAndLicense<StudioCloudPreviewVideo>,
     ctx: StudioAuthContext,
   ) {
     let thumbnailUrl: string | null = null;
@@ -986,6 +1371,8 @@ export class StudioCloudService {
 
     return {
       id: row.id,
+      folder_id: row.folderId ?? null,
+      folder_name: row.folder?.name ?? null,
       share_token: row.shareToken,
       share_url: this.storj.buildPreviewShareUrl(row.shareToken),
       title: row.title,
@@ -998,20 +1385,52 @@ export class StudioCloudService {
       view_count: row.viewCount,
       is_public: row.isPublic,
       thumbnail_url: thumbnailUrl,
+      created_by_license_id: row.createdByLicenseId ?? null,
       created_by_label: row.createdByLabel || '',
+      created_by_key_masked: row.createdByLicense?.licenseKey
+        ? maskLicenseKey(row.createdByLicense.licenseKey)
+        : null,
       can_delete: canMutateWorkspaceObject(ctx, row.createdByLicenseId),
       created_at: row.createdAt.toISOString(),
       expires_at: row.expiresAt?.toISOString() ?? null,
     };
   }
 
-  async listPreviews(ctx: StudioAuthContext) {
+  async listPreviews(
+    ctx: StudioAuthContext,
+    query: ListCloudPreviewsQueryDto = {},
+  ) {
+    const where: Prisma.StudioCloudPreviewVideoWhereInput = {
+      workspaceId: ctx.workspace.id,
+      status: StudioCloudObjectStatus.READY,
+    };
+    const folderFilter = this.resolveFolderFilter(query.folder_id);
+    if (folderFilter !== undefined) {
+      where.folderId = folderFilter;
+    }
+    const uploaderId = this.resolveUploaderFilter(
+      ctx,
+      query.created_by_license_id,
+    );
+    if (uploaderId) {
+      where.createdByLicenseId = uploaderId;
+    }
+    if (query.is_public === 'true') where.isPublic = true;
+    else if (query.is_public === 'false') where.isPublic = false;
+
+    if (query.q?.trim()) {
+      const term = query.q.trim();
+      where.OR = [
+        { title: { contains: term, mode: 'insensitive' } },
+        { postCode: { contains: term, mode: 'insensitive' } },
+        { createdByLabel: { contains: term, mode: 'insensitive' } },
+      ];
+    }
+
     const rows = await this.prisma.studioCloudPreviewVideo.findMany({
-      where: {
-        workspaceId: ctx.workspace.id,
-        status: StudioCloudObjectStatus.READY,
-      },
-      orderBy: { createdAt: 'desc' },
+      where,
+      orderBy: this.resolveSortOrder(query.sort_by, 'title', 'createdAt', true),
+      include: ITEM_RELATIONS_INCLUDE,
       take: 200,
     });
     return Promise.all(rows.map((row) => this.mapPreview(row, ctx)));
@@ -1022,6 +1441,12 @@ export class StudioCloudService {
     dto: InitCloudPreviewUploadDto,
   ) {
     const wsId = ctx.workspace.id;
+    const folder = await this.folderService.resolveAndValidateFolder(
+      wsId,
+      StudioCloudFolderScope.PREVIEW,
+      dto.folder_id,
+    );
+
     const workspace =
       (await this.prisma.studioCloudWorkspace.findUnique({
         where: { id: wsId },
@@ -1054,6 +1479,7 @@ export class StudioCloudService {
       data: {
         id: objectId,
         workspaceId: wsId,
+        folderId: folder?.id ?? null,
         shareToken,
         title: dto.title.trim(),
         postCode: dto.post_code?.trim() || null,
@@ -1072,30 +1498,53 @@ export class StudioCloudService {
       },
     });
 
-    const [uploadUrl, thumbnailUploadUrl] = await Promise.all([
-      this.storj.createPresignedPutUrl({
+    const thumbnailUploadUrl = thumbnailKey
+      ? await this.storj.createPresignedPutUrl({
+          key: thumbnailKey,
+          contentType: 'image/jpeg',
+        })
+      : null;
+
+    if (dto.size_bytes > MULTIPART_THRESHOLD_BYTES) {
+      const mp = await this.storj.initMultipartUpload({
         key: storageKey,
         contentType: 'video/mp4',
-      }),
-      thumbnailKey
-        ? this.storj.createPresignedPutUrl({
-            key: thumbnailKey,
-            contentType: 'image/jpeg',
-          })
-        : Promise.resolve(null),
-    ]);
+        totalSizeBytes: dto.size_bytes,
+      });
+      return {
+        object_id: objectId,
+        share_token: shareToken,
+        share_url: this.storj.buildPreviewShareUrl(shareToken),
+        storage_key: storageKey,
+        upload_mode: 'multipart',
+        upload_id: mp.upload_id,
+        part_size_bytes: mp.part_size_bytes,
+        parts: mp.parts,
+        thumbnail_upload_url: thumbnailUploadUrl,
+      };
+    }
+
+    const uploadUrl = await this.storj.createPresignedPutUrl({
+      key: storageKey,
+      contentType: 'video/mp4',
+    });
 
     return {
       object_id: objectId,
       share_token: shareToken,
       share_url: this.storj.buildPreviewShareUrl(shareToken),
       storage_key: storageKey,
+      upload_mode: 'single',
       upload_url: uploadUrl,
       thumbnail_upload_url: thumbnailUploadUrl,
     };
   }
 
-  async commitPreviewUpload(ctx: StudioAuthContext, previewId: string) {
+  async commitPreviewUpload(
+    ctx: StudioAuthContext,
+    previewId: string,
+    dto: CommitCloudPreviewUploadDto = {},
+  ) {
     const wsId = ctx.workspace.id;
     const preview = await this.prisma.studioCloudPreviewVideo.findFirst({
       where: { id: previewId, workspaceId: wsId },
@@ -1104,6 +1553,14 @@ export class StudioCloudService {
       throw new NotFoundException('Không tìm thấy phiên upload Preview.');
     }
     assertCanMutateWorkspaceObject(ctx, preview.createdByLicenseId);
+
+    if (dto.upload_id && dto.parts && dto.parts.length > 0) {
+      await this.storj.completeMultipartUpload({
+        key: preview.storageKey,
+        uploadId: dto.upload_id,
+        parts: dto.parts,
+      });
+    }
 
     const actualSize = await this.storj.headObjectSize(preview.storageKey);
     if (actualSize === null) {
@@ -1146,6 +1603,7 @@ export class StudioCloudService {
             thumbnailKey: verifiedThumbKey,
             status: StudioCloudObjectStatus.READY,
           },
+          include: ITEM_RELATIONS_INCLUDE,
         });
         return { updated: row, workspace: ws };
       },
@@ -1175,13 +1633,25 @@ export class StudioCloudService {
     }
     assertCanMutateWorkspaceObject(ctx, preview.createdByLicenseId);
 
+    let nextFolderId = preview.folderId;
+    if (dto.folder_id !== undefined) {
+      const folder = await this.folderService.resolveAndValidateFolder(
+        ctx.workspace.id,
+        StudioCloudFolderScope.PREVIEW,
+        dto.folder_id,
+      );
+      nextFolderId = folder?.id ?? null;
+    }
+
     const updated = await this.prisma.studioCloudPreviewVideo.update({
       where: { id: preview.id },
       data: {
         title: dto.title !== undefined ? dto.title.trim() : preview.title,
         isPublic:
           dto.is_public !== undefined ? dto.is_public : preview.isPublic,
+        folderId: nextFolderId,
       },
+      include: ITEM_RELATIONS_INCLUDE,
     });
 
     return this.mapPreview(updated, ctx);
