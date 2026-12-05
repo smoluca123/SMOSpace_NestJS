@@ -72,6 +72,7 @@ function mediaCategoryFolder(category: StudioCloudMediaCategory): string {
   if (category === StudioCloudMediaCategory.BACKGROUND_VIDEO)
     return 'backgrounds';
   if (category === StudioCloudMediaCategory.BGM_AUDIO) return 'bgm';
+  if (category === StudioCloudMediaCategory.BRANDING_ASSET) return 'branding';
   return 'memes';
 }
 
@@ -187,6 +188,7 @@ export class StudioCloudService {
       bgAgg,
       memeAgg,
       bgmAgg,
+      brandingAgg,
       previewsAgg,
     ] = await Promise.all([
       this.prisma.studioCloudWorkspace.findUnique({ where: { id: wsId } }),
@@ -227,6 +229,15 @@ export class StudioCloudService {
         _count: { id: true },
         _sum: { sizeBytes: true, thumbnailSizeBytes: true },
       }),
+      this.prisma.studioCloudMediaAsset.aggregate({
+        where: {
+          workspaceId: wsId,
+          status: StudioCloudObjectStatus.READY,
+          category: StudioCloudMediaCategory.BRANDING_ASSET,
+        },
+        _count: { id: true },
+        _sum: { sizeBytes: true, thumbnailSizeBytes: true },
+      }),
       this.prisma.studioCloudPreviewVideo.aggregate({
         where: { workspaceId: wsId, status: StudioCloudObjectStatus.READY },
         _count: { id: true },
@@ -260,6 +271,11 @@ export class StudioCloudService {
             (bgmAgg._sum.thumbnailSizeBytes ?? BigInt(0)),
         ),
         bgm_count: bgmAgg._count.id,
+        branding_bytes: Number(
+          (brandingAgg._sum.sizeBytes ?? BigInt(0)) +
+            (brandingAgg._sum.thumbnailSizeBytes ?? BigInt(0)),
+        ),
+        branding_count: brandingAgg._count.id,
         previews_bytes: Number(
           (previewsAgg._sum.sizeBytes ?? BigInt(0)) +
             (previewsAgg._sum.thumbnailSizeBytes ?? BigInt(0)),
@@ -943,15 +959,31 @@ export class StudioCloudService {
     ctx: StudioAuthContext,
   ) {
     let thumbnailUrl: string | null = null;
-    if (row.thumbnailKey && this.storj.isConfigured()) {
-      try {
-        thumbnailUrl = await this.storj.createPresignedGetUrl({
-          key: row.thumbnailKey,
-          expiresSec: 3600,
-          inlineContentType: 'image/jpeg',
-        });
-      } catch {
-        thumbnailUrl = null;
+    if (this.storj.isConfigured()) {
+      const isTransparentOrUnthumbnailedImage =
+        row.mimeType.startsWith('image/') &&
+        row.sizeBytes <= BigInt(10 * 1024 * 1024) &&
+        (!row.thumbnailKey ||
+          row.mimeType === 'image/png' ||
+          row.mimeType === 'image/webp' ||
+          row.mimeType === 'image/svg+xml');
+      const previewKey = isTransparentOrUnthumbnailedImage
+        ? row.storageKey
+        : row.thumbnailKey;
+      const previewContentType = isTransparentOrUnthumbnailedImage
+        ? row.mimeType
+        : 'image/jpeg';
+
+      if (previewKey) {
+        try {
+          thumbnailUrl = await this.storj.createPresignedGetUrl({
+            key: previewKey,
+            expiresSec: 3600,
+            inlineContentType: previewContentType,
+          });
+        } catch {
+          thumbnailUrl = null;
+        }
       }
     }
 
