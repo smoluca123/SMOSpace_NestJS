@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
@@ -10,8 +11,17 @@ import {
   StudioTeamRole,
 } from '@prisma/client';
 import { PrismaService } from 'src/prisma/prisma.service';
-import { AdminListWorkspacesQueryDto } from 'src/resources/studio-license/dto/studio-license.dto';
+import {
+  AdminListWorkspaceMembersQueryDto,
+  AdminListWorkspacesQueryDto,
+} from 'src/resources/studio-license/dto/studio-license.dto';
+import { TeamCreateMemberDto } from 'src/resources/studio-license/dto/studio-team.dto';
+import { StudioAdminActor } from 'src/resources/studio-license/guards/studio-license-admin.guard';
 import { StorjS3Service } from 'src/resources/studio-license/storj-s3.service';
+import {
+  generateMemberLicenseKey,
+  normalizeLicenseKey,
+} from 'src/resources/studio-license/studio-license.policy';
 
 export type AdminWorkspaceObjectType =
   | 'preset'
@@ -223,7 +233,288 @@ export class StudioAdminService {
       totalCount,
       currentPage: page,
       pageSize,
+      totalPage: Math.max(1, Math.ceil(totalCount / pageSize)),
+      total_pages: Math.max(1, Math.ceil(totalCount / pageSize)),
     };
+  }
+
+  /**
+   * Admin: Permanently delete a license key.
+   * - Enforces self-protection so an Admin cannot delete the active key they are authenticated with.
+   * - Deleting a Workspace OWNER key cleans up child MEMBER keys and deletes all Storj S3 objects.
+   * - Deleting a MEMBER key preserves shared Team Cloud assets (schema sets createdByLicenseId -> null).
+   */
+  async deleteLicense(licenseKey: string, actor?: StudioAdminActor) {
+    const normalizedKey = normalizeLicenseKey(licenseKey);
+    const existing = await this.prisma.studioLicense.findUnique({
+      where: { licenseKey: normalizedKey },
+      include: {
+        ownedWorkspace: {
+          include: {
+            presets: { select: { storageKey: true } },
+            projects: { select: { storageKey: true } },
+            mediaAssets: { select: { storageKey: true, thumbnailKey: true } },
+            previewVideos: { select: { storageKey: true, thumbnailKey: true } },
+          },
+        },
+      },
+    });
+
+    if (!existing) {
+      throw new NotFoundException(
+        `License key ${normalizedKey} không tồn tại.`,
+      );
+    }
+
+    if (actor && !actor.viaSecret && actor.license?.id === existing.id) {
+      throw new BadRequestException(
+        'Không thể tự xóa chính License Key Admin đang đăng nhập.',
+      );
+    }
+
+    const keysToDelete: Array<string | null | undefined> = [];
+    if (existing.ownedWorkspace) {
+      for (const p of existing.ownedWorkspace.presets) {
+        if (p.storageKey) keysToDelete.push(p.storageKey);
+      }
+      for (const pr of existing.ownedWorkspace.projects) {
+        if (pr.storageKey) keysToDelete.push(pr.storageKey);
+      }
+      for (const m of existing.ownedWorkspace.mediaAssets) {
+        if (m.storageKey) keysToDelete.push(m.storageKey);
+        if (m.thumbnailKey) keysToDelete.push(m.thumbnailKey);
+      }
+      for (const v of existing.ownedWorkspace.previewVideos) {
+        if (v.storageKey) keysToDelete.push(v.storageKey);
+        if (v.thumbnailKey) keysToDelete.push(v.thumbnailKey);
+      }
+    }
+
+    let deletedMembersCount = 0;
+    await this.prisma.$transaction(async (tx) => {
+      if (existing.ownedWorkspace) {
+        const delMembers = await tx.studioLicense.deleteMany({
+          where: {
+            id: { not: existing.id },
+            OR: [
+              { workspaceId: existing.ownedWorkspace.id },
+              { parentLicenseId: existing.id },
+            ],
+          },
+        });
+        deletedMembersCount = delMembers.count;
+      } else if (existing.teamRole === StudioTeamRole.OWNER) {
+        const delMembers = await tx.studioLicense.deleteMany({
+          where: {
+            id: { not: existing.id },
+            parentLicenseId: existing.id,
+          },
+        });
+        deletedMembersCount = delMembers.count;
+      }
+
+      await tx.studioLicense.delete({ where: { id: existing.id } });
+    });
+
+    if (keysToDelete.length > 0) {
+      await Promise.all(
+        keysToDelete.map((key) => this.storj.deleteObjectSafe(key)),
+      );
+    }
+
+    return {
+      deleted: true,
+      license_key: existing.licenseKey,
+      deleted_member_keys: deletedMembersCount,
+      deleted_storage_objects: keysToDelete.length,
+    };
+  }
+
+  /**
+   * Admin: Paginated list of Team MEMBER license keys belonging to a Cloud Workspace.
+   */
+  async listWorkspaceMembers(
+    workspaceId: string,
+    query: AdminListWorkspaceMembersQueryDto,
+  ) {
+    const ws = await this.prisma.studioCloudWorkspace.findUnique({
+      where: { id: workspaceId },
+      select: { id: true, ownerLicenseId: true },
+    });
+    if (!ws) {
+      throw new NotFoundException('Cloud Workspace không tồn tại.');
+    }
+
+    const page = query.page ?? 1;
+    const pageSize = query.pageSize ?? 10;
+
+    const andFilters: Prisma.StudioLicenseWhereInput[] = [
+      { teamRole: StudioTeamRole.MEMBER },
+      {
+        OR: [{ workspaceId: ws.id }, { parentLicenseId: ws.ownerLicenseId }],
+      },
+    ];
+
+    if (query.status) {
+      andFilters.push({ status: query.status });
+    }
+
+    if (query.search?.trim()) {
+      const term = query.search.trim();
+      andFilters.push({
+        OR: [
+          { licenseKey: { contains: term, mode: 'insensitive' } },
+          { memberLabel: { contains: term, mode: 'insensitive' } },
+          { customerName: { contains: term, mode: 'insensitive' } },
+          { customerEmail: { contains: term, mode: 'insensitive' } },
+          { hwid: { contains: term, mode: 'insensitive' } },
+          { note: { contains: term, mode: 'insensitive' } },
+        ],
+      });
+    }
+
+    const where: Prisma.StudioLicenseWhereInput = { AND: andFilters };
+
+    const [totalCount, rows] = await Promise.all([
+      this.prisma.studioLicense.count({ where }),
+      this.prisma.studioLicense.findMany({
+        where,
+        orderBy: { createdAt: 'desc' },
+        skip: (page - 1) * pageSize,
+        take: pageSize,
+      }),
+    ]);
+
+    return {
+      items: rows.map((row) => ({
+        id: row.id,
+        license_key: row.licenseKey,
+        plan: row.plan,
+        status: row.status,
+        is_admin: row.isAdmin,
+        team_role: row.teamRole,
+        max_seats: row.maxSeats,
+        used_seats: 1,
+        cloud_storage_limit_bytes: Number(row.cloudStorageLimitBytes),
+        workspace_id: row.workspaceId,
+        member_label: row.memberLabel,
+        hwid: row.hwid,
+        customer_name: row.customerName,
+        customer_email: row.customerEmail,
+        note: row.note,
+        expires_at: row.expiresAt?.toISOString() ?? null,
+        last_verified_at: row.lastVerifiedAt?.toISOString() ?? null,
+        created_at: row.createdAt.toISOString(),
+      })),
+      total: totalCount,
+      totalCount,
+      currentPage: page,
+      pageSize,
+      totalPage: Math.max(1, Math.ceil(totalCount / pageSize)),
+      total_pages: Math.max(1, Math.ceil(totalCount / pageSize)),
+    };
+  }
+
+  /**
+   * Admin: Directly issue a new Team MEMBER seat key for any Cloud Workspace.
+   */
+  async createWorkspaceMemberKey(
+    workspaceId: string,
+    dto: TeamCreateMemberDto,
+  ) {
+    const label = dto.member_label.trim();
+    if (!label) {
+      throw new BadRequestException(
+        'Vui lòng nhập tên gợi nhớ cho thành viên.',
+      );
+    }
+
+    return this.prisma.$transaction(async (tx) => {
+      const workspace = await tx.studioCloudWorkspace.findUnique({
+        where: { id: workspaceId },
+        include: { ownerLicense: true },
+      });
+
+      if (!workspace) {
+        throw new NotFoundException('Cloud Workspace không tồn tại.');
+      }
+
+      const owner = workspace.ownerLicense;
+      const maxSeats = Math.max(1, workspace.maxSeats || owner.maxSeats || 1);
+      const existingNonRevoked = await tx.studioLicense.count({
+        where: {
+          teamRole: StudioTeamRole.MEMBER,
+          status: { not: StudioLicenseStatus.REVOKED },
+          OR: [{ workspaceId: workspace.id }, { parentLicenseId: owner.id }],
+        },
+      });
+
+      const currentUsed = 1 + existingNonRevoked;
+      if (currentUsed >= maxSeats) {
+        throw new ConflictException({
+          error_code: 'SEAT_LIMIT_REACHED',
+          message: `Workspace đã dùng hết ${currentUsed}/${maxSeats} seats. Hãy tăng Max Seats hoặc thu hồi/xóa key thành viên cũ.`,
+        });
+      }
+
+      let memberKey = generateMemberLicenseKey();
+      while (
+        await tx.studioLicense.findUnique({
+          where: { licenseKey: memberKey },
+          select: { id: true },
+        })
+      ) {
+        memberKey = generateMemberLicenseKey();
+      }
+
+      const created = await tx.studioLicense.create({
+        data: {
+          licenseKey: memberKey,
+          plan: owner.plan,
+          status: StudioLicenseStatus.ACTIVE,
+          isAdmin: false,
+          teamRole: StudioTeamRole.MEMBER,
+          maxSeats: 1,
+          parentLicenseId: owner.id,
+          workspaceId: workspace.id,
+          memberLabel: label,
+          customerName: dto.customer_name?.trim() || label,
+          customerEmail: dto.customer_email?.trim() || null,
+          note: dto.note?.trim() || null,
+          expiresAt: owner.expiresAt,
+          durationDays: owner.durationDays,
+          cloudStorageLimitBytes: workspace.storageLimitBytes,
+        },
+      });
+
+      const nextUsed = currentUsed + 1;
+      return {
+        license_key: created.licenseKey,
+        member: {
+          id: created.id,
+          license_key: created.licenseKey,
+          plan: created.plan,
+          status: created.status,
+          is_admin: created.isAdmin,
+          team_role: created.teamRole,
+          max_seats: created.maxSeats,
+          used_seats: 1,
+          cloud_storage_limit_bytes: Number(created.cloudStorageLimitBytes),
+          workspace_id: created.workspaceId,
+          member_label: created.memberLabel,
+          hwid: null,
+          customer_name: created.customerName,
+          customer_email: created.customerEmail,
+          note: created.note,
+          expires_at: created.expiresAt?.toISOString() ?? null,
+          last_verified_at: null,
+          created_at: created.createdAt.toISOString(),
+        },
+        used_seats: nextUsed,
+        max_seats: maxSeats,
+        available_seats: Math.max(0, maxSeats - nextUsed),
+      };
+    });
   }
 
   async listWorkspaceObjects(

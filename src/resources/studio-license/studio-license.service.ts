@@ -293,7 +293,15 @@ export class StudioLicenseService {
       !nextExpiresAt &&
       license.teamRole !== StudioTeamRole.MEMBER
     ) {
-      const effectiveDays = license.durationDays ?? policy.defaultDurationDays;
+      const metaObj =
+        license.metadata &&
+        typeof license.metadata === 'object' &&
+        !Array.isArray(license.metadata)
+          ? (license.metadata as Record<string, unknown>)
+          : null;
+      const effectiveDays = metaObj?.no_expiry
+        ? null
+        : (license.durationDays ?? policy.defaultDurationDays);
       if (effectiveDays && effectiveDays > 0) {
         nextExpiresAt = new Date(now.getTime() + effectiveDays * MS_PER_DAY);
       }
@@ -502,8 +510,15 @@ export class StudioLicenseService {
           !nextExpiresAt &&
           license.teamRole !== StudioTeamRole.MEMBER
         ) {
-          const effectiveDays =
-            license.durationDays ?? policy.defaultDurationDays;
+          const metaObj =
+            license.metadata &&
+            typeof license.metadata === 'object' &&
+            !Array.isArray(license.metadata)
+              ? (license.metadata as Record<string, unknown>)
+              : null;
+          const effectiveDays = metaObj?.no_expiry
+            ? null
+            : (license.durationDays ?? policy.defaultDurationDays);
           if (effectiveDays && effectiveDays > 0) {
             nextExpiresAt = new Date(
               now.getTime() + effectiveDays * MS_PER_DAY,
@@ -626,9 +641,15 @@ export class StudioLicenseService {
     const policy = LICENSE_PLAN_POLICIES[dto.plan];
     const isAdmin = Boolean(dto.is_admin);
     const fixedExpiry = dto.expires_at ? new Date(dto.expires_at) : null;
-    const durationDays = fixedExpiry
-      ? null
-      : (dto.duration_days ?? policy.defaultDurationDays);
+    const explicitNoExpiry = !fixedExpiry && dto.duration_days === null;
+    const durationDays =
+      fixedExpiry || explicitNoExpiry
+        ? null
+        : (dto.duration_days ?? policy.defaultDurationDays);
+    const initialMetadata: Prisma.InputJsonValue | undefined =
+      explicitNoExpiry && policy.defaultDurationDays !== null
+        ? ({ no_expiry: true } as Prisma.InputJsonValue)
+        : undefined;
     const teamPackage = isTeamPlan(dto.plan);
     const maxSeats = teamPackage
       ? Math.max(2, dto.max_seats ?? policy.defaultSeats)
@@ -671,6 +692,9 @@ export class StudioLicenseService {
             customerName: dto.customer_name?.trim() || null,
             customerEmail: dto.customer_email?.trim() || null,
             note: dto.note?.trim() || null,
+            ...(initialMetadata !== undefined
+              ? { metadata: initialMetadata }
+              : {}),
           },
         });
 
@@ -854,6 +878,8 @@ export class StudioLicenseService {
       totalCount,
       currentPage: page,
       pageSize,
+      totalPage: Math.max(1, Math.ceil(totalCount / pageSize)),
+      total_pages: Math.max(1, Math.ceil(totalCount / pageSize)),
     };
   }
 
