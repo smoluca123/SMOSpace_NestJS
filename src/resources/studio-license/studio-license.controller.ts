@@ -18,6 +18,7 @@ import { Request } from 'express';
 import {
   AdminGenerateLicensesDto,
   AdminListLicensesQueryDto,
+  AdminListWorkspaceMembersQueryDto,
   AdminListWorkspacesQueryDto,
   AdminResetHwidDto,
   AdminUpdateLicenseDto,
@@ -25,6 +26,7 @@ import {
   ResetStudioLicenseHwidDto,
   VerifyStudioLicenseDto,
 } from 'src/resources/studio-license/dto/studio-license.dto';
+import { TeamCreateMemberDto } from 'src/resources/studio-license/dto/studio-team.dto';
 import {
   StudioAdminRequest,
   StudioLicenseAdminGuard,
@@ -207,6 +209,53 @@ export class StudioLicenseController {
     };
   }
 
+  @Get('admin/workspaces/:workspaceId/members')
+  @UseGuards(StudioLicenseAdminGuard)
+  @ApiHeader({ name: 'x-license-admin-key', required: false })
+  @ApiHeader({ name: 'x-studio-license-key', required: false })
+  @ApiOperation({
+    summary: 'Admin: Paginated list of Team MEMBER license keys in a workspace',
+  })
+  async adminWorkspaceMembers(
+    @Param('workspaceId') workspaceId: string,
+    @Query() query: AdminListWorkspaceMembersQueryDto,
+  ) {
+    const data = await this.adminService.listWorkspaceMembers(
+      workspaceId,
+      query,
+    );
+    return {
+      type: 'pagination',
+      message: 'Workspace members fetched successfully',
+      data,
+      statusCode: HttpStatus.OK,
+      date: new Date(),
+    };
+  }
+
+  @Post('admin/workspaces/:workspaceId/members')
+  @UseGuards(StudioLicenseAdminGuard)
+  @ApiHeader({ name: 'x-license-admin-key', required: false })
+  @ApiHeader({ name: 'x-studio-license-key', required: false })
+  @ApiOperation({
+    summary: 'Admin: Issue a new Team MEMBER license key for a workspace',
+  })
+  async adminCreateWorkspaceMember(
+    @Param('workspaceId') workspaceId: string,
+    @Body() dto: TeamCreateMemberDto,
+  ) {
+    const data = await this.adminService.createWorkspaceMemberKey(
+      workspaceId,
+      dto,
+    );
+    return {
+      message: 'Created workspace member license key successfully',
+      data,
+      statusCode: HttpStatus.CREATED,
+      date: new Date(),
+    };
+  }
+
   @Get('admin/workspaces/:workspaceId/objects')
   @UseGuards(StudioLicenseAdminGuard)
   @ApiHeader({ name: 'x-license-admin-key', required: false })
@@ -294,7 +343,7 @@ export class StudioLicenseController {
     };
   }
 
-  // Keep parameterized route after all static /admin/* routes to prevent path shadowing.
+  // Keep parameterized routes after all static /admin/* routes to prevent path shadowing.
   @Patch('admin/:licenseKey')
   @UseGuards(StudioLicenseAdminGuard)
   @ApiHeader({ name: 'x-license-admin-key', required: false })
@@ -315,6 +364,30 @@ export class StudioLicenseController {
     );
     return {
       message: 'License updated successfully',
+      data,
+      statusCode: HttpStatus.OK,
+      date: new Date(),
+    };
+  }
+
+  @Delete('admin/:licenseKey')
+  @UseGuards(StudioLicenseAdminGuard)
+  @ApiHeader({ name: 'x-license-admin-key', required: false })
+  @ApiHeader({ name: 'x-studio-license-key', required: false })
+  @ApiOperation({
+    summary:
+      'Admin: Permanently delete a license key (cleans up owned Workspace S3 objects and child member keys)',
+  })
+  async adminDelete(
+    @Param('licenseKey') licenseKey: string,
+    @Req() req: StudioAdminRequest,
+  ) {
+    const data = await this.adminService.deleteLicense(
+      licenseKey,
+      req.studioAdminActor,
+    );
+    return {
+      message: 'License deleted successfully',
       data,
       statusCode: HttpStatus.OK,
       date: new Date(),

@@ -4,7 +4,7 @@ import {
   StudioLicenseStatus,
   StudioTeamRole,
 } from '@prisma/client';
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import {
   IsBoolean,
   IsEmail,
@@ -20,6 +20,7 @@ import {
   Max,
   MaxLength,
   Min,
+  ValidateIf,
 } from 'class-validator';
 import { HwidResetQuotaEvaluation } from 'src/resources/studio-license/studio-license.policy';
 
@@ -129,14 +130,20 @@ export class AdminGenerateLicensesDto {
 
   @ApiPropertyOptional({
     description:
-      'Optional custom validity days started upon first activation (null for LIFETIME)',
+      'Optional custom validity days started upon first activation (pass null for lifetime / no expiry)',
+    nullable: true,
   })
   @IsOptional()
-  @Type(() => Number)
+  @Transform(({ value }) => {
+    if (value === undefined) return undefined;
+    if (value === null || value === '') return null;
+    return Number(value);
+  })
+  @ValidateIf((_, value) => value !== null && value !== undefined)
   @IsInt()
   @Min(1)
   @Max(3650)
-  duration_days?: number;
+  duration_days?: number | null;
 
   @ApiPropertyOptional({
     description:
@@ -351,6 +358,36 @@ export class AdminWorkspaceObjectsQueryDto {
   @IsOptional()
   @IsIn(['all', 'preset', 'project', 'media', 'preview'])
   type?: 'all' | 'preset' | 'project' | 'media' | 'preview';
+}
+
+export class AdminListWorkspaceMembersQueryDto {
+  @ApiPropertyOptional({ enum: StudioLicenseStatus })
+  @IsOptional()
+  @IsEnum(StudioLicenseStatus)
+  status?: StudioLicenseStatus;
+
+  @ApiPropertyOptional({
+    description: 'Filter member keys by label, key, name, email, HWID, or note',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  search?: string;
+
+  @ApiPropertyOptional({ default: 1 })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  page?: number;
+
+  @ApiPropertyOptional({ default: 10 })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(100)
+  pageSize?: number;
 }
 
 export type StudioLicenseErrorCode =
