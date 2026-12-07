@@ -125,6 +125,31 @@ export function assertCanMutateWorkspaceObject(
 }
 
 /**
+ * Returns true if the authenticated license may delete a Cloud Finished Output:
+ * - Admin license: always allowed
+ * - Team MEMBER: STRICTLY DENIED (even for outputs uploaded by themselves)
+ * - Workspace OWNER (Team Owner or Personal Workspace Owner): allowed
+ */
+export function canDeleteCloudOutput(ctx: StudioAuthContext): boolean {
+  if (ctx.license.isAdmin) return true;
+  if (ctx.license.teamRole === StudioTeamRole.MEMBER) return false;
+  return (
+    ctx.license.teamRole === StudioTeamRole.OWNER ||
+    ctx.workspace.ownerLicenseId === ctx.license.id
+  );
+}
+
+export function assertCanDeleteCloudOutput(ctx: StudioAuthContext): void {
+  if (!canDeleteCloudOutput(ctx)) {
+    throw new ForbiddenException({
+      error_code: 'TEAM_OWNER_ONLY_DELETE_OUTPUT',
+      message:
+        'Chỉ Chủ nhóm (Team Owner) mới có quyền xóa video thành phẩm trên Cloud.',
+    });
+  }
+}
+
+/**
  * Protects /studio-license/cloud/* and /studio-license/team/* endpoints.
  * Authenticates via `x-studio-license-key` + `x-studio-hwid`, enforcing:
  * - ACTIVE status & expiry

@@ -90,9 +90,9 @@ export class PatchCloudFolderDto {
 }
 
 export class MoveCloudItemsDto {
-  @ApiProperty({ enum: ['preset', 'project', 'media', 'preview'] })
-  @IsIn(['preset', 'project', 'media', 'preview'])
-  item_type: 'preset' | 'project' | 'media' | 'preview';
+  @ApiProperty({ enum: ['preset', 'project', 'media', 'preview', 'output'] })
+  @IsIn(['preset', 'project', 'media', 'preview', 'output'])
+  item_type: 'preset' | 'project' | 'media' | 'preview' | 'output';
 
   @ApiProperty({ type: [String] })
   @IsArray()
@@ -111,9 +111,9 @@ export class MoveCloudItemsDto {
 }
 
 export class AbortMultipartUploadDto {
-  @ApiProperty({ enum: ['project', 'media', 'preview'] })
-  @IsIn(['project', 'media', 'preview'])
-  item_type: 'project' | 'media' | 'preview';
+  @ApiProperty({ enum: ['project', 'media', 'preview', 'output'] })
+  @IsIn(['project', 'media', 'preview', 'output'])
+  item_type: 'project' | 'media' | 'preview' | 'output';
 
   @ApiProperty()
   @IsString()
@@ -673,6 +673,159 @@ export class PatchCloudPreviewDto {
   @IsOptional()
   @IsBoolean()
   is_public?: boolean;
+
+  @ApiPropertyOptional({ nullable: true })
+  @IsOptional()
+  @IsString()
+  folder_id?: string | null;
+}
+
+// ---- Cloud Finished Outputs (Full-Resolution Rendered MP4) ----
+
+export class ListCloudOutputsQueryDto {
+  @ApiPropertyOptional({
+    description: 'Folder UUID, "root" for unfiled items, or omit for all',
+  })
+  @IsOptional()
+  @IsString()
+  folder_id?: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  @MaxLength(160)
+  q?: string;
+
+  @ApiPropertyOptional({
+    description: 'Filter by uploader license ID, or "me" for current license',
+  })
+  @IsOptional()
+  @IsString()
+  created_by_license_id?: string;
+
+  @ApiPropertyOptional({ enum: CLOUD_SORT_VALUES })
+  @IsOptional()
+  @IsIn(CLOUD_SORT_VALUES)
+  sort_by?: CloudSortBy;
+}
+
+export class InitCloudOutputUploadDto {
+  @ApiPropertyOptional({ nullable: true })
+  @IsOptional()
+  @IsString()
+  folder_id?: string | null;
+
+  @ApiProperty({ example: 'Drama Threads #42' })
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(180)
+  title: string;
+
+  @ApiProperty({ example: 'threads_Dgkp0oOjbRt_1080p.mp4' })
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(255)
+  file_name: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  @MaxLength(2000)
+  source_url?: string | null;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  post_code?: string | null;
+
+  @ApiPropertyOptional({ default: '9:16' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(16)
+  aspect_ratio?: string;
+
+  @ApiPropertyOptional({ default: '1080x1920' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(32)
+  resolution?: string;
+
+  @ApiPropertyOptional({ default: 30 })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(120)
+  fps?: number;
+
+  @ApiPropertyOptional({ default: 0 })
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0)
+  duration_sec?: number;
+
+  @ApiPropertyOptional({ default: 0 })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  box_count?: number;
+
+  @ApiProperty({ minimum: 1 })
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  size_bytes: number;
+
+  @ApiProperty()
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(128)
+  checksum_sha256: string;
+
+  @ApiPropertyOptional({ default: false })
+  @IsOptional()
+  @IsBoolean()
+  has_thumbnail?: boolean;
+
+  @ApiPropertyOptional({ default: 0 })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  thumbnail_size_bytes?: number;
+}
+
+export class CommitCloudOutputUploadDto {
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  upload_id?: string | null;
+
+  @ApiPropertyOptional({ type: [MultipartPartDto] })
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => MultipartPartDto)
+  parts?: MultipartPartDto[] | null;
+}
+
+export class PatchCloudOutputDto {
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(180)
+  title?: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(255)
+  file_name?: string;
 
   @ApiPropertyOptional({ nullable: true })
   @IsOptional()

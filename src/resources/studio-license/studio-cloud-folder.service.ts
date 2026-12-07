@@ -169,6 +169,7 @@ export class StudioCloudFolderService {
             projects: { where: { status: StudioCloudObjectStatus.READY } },
             mediaAssets: { where: { status: StudioCloudObjectStatus.READY } },
             previewVideos: { where: { status: StudioCloudObjectStatus.READY } },
+            outputs: { where: { status: StudioCloudObjectStatus.READY } },
           },
         },
       },
@@ -195,7 +196,9 @@ export class StudioCloudFolderService {
             ? row._count.projects
             : row.scope === StudioCloudFolderScope.PREVIEW
               ? row._count.previewVideos
-              : row._count.mediaAssets;
+              : row.scope === StudioCloudFolderScope.OUTPUT
+                ? row._count.outputs
+                : row._count.mediaAssets;
 
       return {
         id: row.id,
@@ -423,6 +426,10 @@ export class StudioCloudFolderService {
         where: { workspaceId: ctx.workspace.id, folderId: folder.id },
         data: { folderId: folder.parentId },
       });
+      await tx.studioCloudOutput.updateMany({
+        where: { workspaceId: ctx.workspace.id, folderId: folder.id },
+        data: { folderId: folder.parentId },
+      });
       await tx.studioCloudFolder.delete({ where: { id: folder.id } });
     });
 
@@ -513,6 +520,32 @@ export class StudioCloudFolderService {
         assertCanMutateWorkspaceObject(ctx, row.createdByLicenseId);
       }
       await this.prisma.studioCloudPreviewVideo.updateMany({
+        where: { id: { in: rows.map((r) => r.id) }, workspaceId: wsId },
+        data: { folderId: targetFolder?.id ?? null },
+      });
+      return {
+        moved_count: rows.length,
+        target_folder_id: targetFolder?.id ?? null,
+      };
+    }
+
+    if (dto.item_type === 'output') {
+      if (
+        targetFolder &&
+        targetFolder.scope !== StudioCloudFolderScope.OUTPUT
+      ) {
+        throw new BadRequestException(
+          'Thư mục đích phải thuộc nhóm Thành phẩm (Outputs).',
+        );
+      }
+      const rows = await this.prisma.studioCloudOutput.findMany({
+        where: { id: { in: uniqueIds }, workspaceId: wsId },
+        select: { id: true, createdByLicenseId: true },
+      });
+      for (const row of rows) {
+        assertCanMutateWorkspaceObject(ctx, row.createdByLicenseId);
+      }
+      await this.prisma.studioCloudOutput.updateMany({
         where: { id: { in: rows.map((r) => r.id) }, workspaceId: wsId },
         data: { folderId: targetFolder?.id ?? null },
       });

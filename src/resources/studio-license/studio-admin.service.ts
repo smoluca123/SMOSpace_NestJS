@@ -27,7 +27,8 @@ export type AdminWorkspaceObjectType =
   | 'preset'
   | 'project'
   | 'media'
-  | 'preview';
+  | 'preview'
+  | 'output';
 
 export interface AdminWorkspaceObjectItem {
   id: string;
@@ -64,6 +65,7 @@ export class StudioAdminService {
       projectsCount,
       mediaCount,
       previewsCount,
+      outputsCount,
       topWorkspaces,
     ] = await Promise.all([
       this.prisma.studioLicense.count(),
@@ -91,6 +93,9 @@ export class StudioAdminService {
         where: { status: StudioCloudObjectStatus.READY },
       }),
       this.prisma.studioCloudPreviewVideo.count({
+        where: { status: StudioCloudObjectStatus.READY },
+      }),
+      this.prisma.studioCloudOutput.count({
         where: { status: StudioCloudObjectStatus.READY },
       }),
       this.prisma.studioCloudWorkspace.findMany({
@@ -126,6 +131,7 @@ export class StudioAdminService {
         projects: projectsCount,
         media: mediaCount,
         previews: previewsCount,
+        outputs: outputsCount,
       },
       top_workspaces: topWorkspaces.map((ws) => ({
         id: ws.id,
@@ -187,6 +193,7 @@ export class StudioAdminService {
               projects: true,
               mediaAssets: true,
               previewVideos: true,
+              outputs: true,
             },
           },
         },
@@ -227,6 +234,7 @@ export class StudioAdminService {
         projects_count: ws._count.projects,
         media_count: ws._count.mediaAssets,
         previews_count: ws._count.previewVideos,
+        outputs_count: ws._count.outputs,
         created_at: ws.createdAt.toISOString(),
       })),
       total: totalCount,
@@ -255,6 +263,7 @@ export class StudioAdminService {
             projects: { select: { storageKey: true } },
             mediaAssets: { select: { storageKey: true, thumbnailKey: true } },
             previewVideos: { select: { storageKey: true, thumbnailKey: true } },
+            outputs: { select: { storageKey: true, thumbnailKey: true } },
           },
         },
       },
@@ -287,6 +296,10 @@ export class StudioAdminService {
       for (const v of existing.ownedWorkspace.previewVideos) {
         if (v.storageKey) keysToDelete.push(v.storageKey);
         if (v.thumbnailKey) keysToDelete.push(v.thumbnailKey);
+      }
+      for (const o of existing.ownedWorkspace.outputs) {
+        if (o.storageKey) keysToDelete.push(o.storageKey);
+        if (o.thumbnailKey) keysToDelete.push(o.thumbnailKey);
       }
     }
 
@@ -607,6 +620,25 @@ export class StudioAdminService {
       }
     }
 
+    if (type === 'all' || type === 'output') {
+      const outputs = await this.prisma.studioCloudOutput.findMany({
+        where: { workspaceId, status: StudioCloudObjectStatus.READY },
+        orderBy: { createdAt: 'desc' },
+        take: 300,
+      });
+      for (const o of outputs) {
+        items.push({
+          id: o.id,
+          type: 'output',
+          title: o.title || o.fileName,
+          category: `OUTPUT ${o.resolution}`,
+          size_bytes: Number(o.sizeBytes + o.thumbnailSizeBytes),
+          created_at: o.createdAt.toISOString(),
+          created_by_label: o.createdByLabel || undefined,
+        });
+      }
+    }
+
     items.sort(
       (a, b) =>
         new Date(b.created_at).getTime() - new Date(a.created_at).getTime(),
@@ -626,24 +658,29 @@ export class StudioAdminService {
       throw new NotFoundException('Cloud Workspace không tồn tại.');
     }
 
-    const [presetsAgg, projectsAgg, mediaAgg, previewsAgg] = await Promise.all([
-      this.prisma.studioCloudPreset.aggregate({
-        where: { workspaceId },
-        _sum: { sizeBytes: true },
-      }),
-      this.prisma.studioCloudProject.aggregate({
-        where: { workspaceId, status: StudioCloudObjectStatus.READY },
-        _sum: { sizeBytes: true },
-      }),
-      this.prisma.studioCloudMediaAsset.aggregate({
-        where: { workspaceId, status: StudioCloudObjectStatus.READY },
-        _sum: { sizeBytes: true, thumbnailSizeBytes: true },
-      }),
-      this.prisma.studioCloudPreviewVideo.aggregate({
-        where: { workspaceId, status: StudioCloudObjectStatus.READY },
-        _sum: { sizeBytes: true, thumbnailSizeBytes: true },
-      }),
-    ]);
+    const [presetsAgg, projectsAgg, mediaAgg, previewsAgg, outputsAgg] =
+      await Promise.all([
+        this.prisma.studioCloudPreset.aggregate({
+          where: { workspaceId },
+          _sum: { sizeBytes: true },
+        }),
+        this.prisma.studioCloudProject.aggregate({
+          where: { workspaceId, status: StudioCloudObjectStatus.READY },
+          _sum: { sizeBytes: true },
+        }),
+        this.prisma.studioCloudMediaAsset.aggregate({
+          where: { workspaceId, status: StudioCloudObjectStatus.READY },
+          _sum: { sizeBytes: true, thumbnailSizeBytes: true },
+        }),
+        this.prisma.studioCloudPreviewVideo.aggregate({
+          where: { workspaceId, status: StudioCloudObjectStatus.READY },
+          _sum: { sizeBytes: true, thumbnailSizeBytes: true },
+        }),
+        this.prisma.studioCloudOutput.aggregate({
+          where: { workspaceId, status: StudioCloudObjectStatus.READY },
+          _sum: { sizeBytes: true, thumbnailSizeBytes: true },
+        }),
+      ]);
 
     const exactUsed =
       (presetsAgg._sum.sizeBytes ?? BigInt(0)) +
@@ -651,7 +688,9 @@ export class StudioAdminService {
       (mediaAgg._sum.sizeBytes ?? BigInt(0)) +
       (mediaAgg._sum.thumbnailSizeBytes ?? BigInt(0)) +
       (previewsAgg._sum.sizeBytes ?? BigInt(0)) +
-      (previewsAgg._sum.thumbnailSizeBytes ?? BigInt(0));
+      (previewsAgg._sum.thumbnailSizeBytes ?? BigInt(0)) +
+      (outputsAgg._sum.sizeBytes ?? BigInt(0)) +
+      (outputsAgg._sum.thumbnailSizeBytes ?? BigInt(0));
 
     const updated = await this.prisma.studioCloudWorkspace.update({
       where: { id: workspaceId },
@@ -716,9 +755,22 @@ export class StudioAdminService {
       await this.prisma.studioCloudPreviewVideo.delete({
         where: { id: row.id },
       });
+    } else if (type === 'output') {
+      const row = await this.prisma.studioCloudOutput.findFirst({
+        where: { id: objectId, workspaceId },
+      });
+      if (!row) throw new NotFoundException('Video thành phẩm không tồn tại.');
+      keysToDelete.push(row.storageKey, row.thumbnailKey);
+      reclaimBytes =
+        row.status === StudioCloudObjectStatus.READY
+          ? row.sizeBytes + row.thumbnailSizeBytes
+          : BigInt(0);
+      await this.prisma.studioCloudOutput.delete({
+        where: { id: row.id },
+      });
     } else {
       throw new BadRequestException(
-        'Loại đối tượng không hợp lệ (chỉ chấp nhận preset, project, media, preview).',
+        'Loại đối tượng không hợp lệ (chỉ chấp nhận preset, project, media, preview, output).',
       );
     }
 
@@ -752,41 +804,51 @@ export class StudioAdminService {
   async cleanupPendingUploads() {
     const cutoff = new Date(Date.now() - STALE_PENDING_WINDOW_MS);
 
-    const [staleProjects, staleMedia, stalePreviews] = await Promise.all([
-      this.prisma.studioCloudProject.findMany({
-        where: {
-          status: StudioCloudObjectStatus.PENDING,
-          createdAt: { lt: cutoff },
-        },
-        select: { id: true, storageKey: true },
-      }),
-      this.prisma.studioCloudMediaAsset.findMany({
-        where: {
-          status: StudioCloudObjectStatus.PENDING,
-          createdAt: { lt: cutoff },
-        },
-        select: { id: true, storageKey: true, thumbnailKey: true },
-      }),
-      this.prisma.studioCloudPreviewVideo.findMany({
-        where: {
-          status: StudioCloudObjectStatus.PENDING,
-          createdAt: { lt: cutoff },
-        },
-        select: { id: true, storageKey: true, thumbnailKey: true },
-      }),
-    ]);
+    const [staleProjects, staleMedia, stalePreviews, staleOutputs] =
+      await Promise.all([
+        this.prisma.studioCloudProject.findMany({
+          where: {
+            status: StudioCloudObjectStatus.PENDING,
+            createdAt: { lt: cutoff },
+          },
+          select: { id: true, storageKey: true },
+        }),
+        this.prisma.studioCloudMediaAsset.findMany({
+          where: {
+            status: StudioCloudObjectStatus.PENDING,
+            createdAt: { lt: cutoff },
+          },
+          select: { id: true, storageKey: true, thumbnailKey: true },
+        }),
+        this.prisma.studioCloudPreviewVideo.findMany({
+          where: {
+            status: StudioCloudObjectStatus.PENDING,
+            createdAt: { lt: cutoff },
+          },
+          select: { id: true, storageKey: true, thumbnailKey: true },
+        }),
+        this.prisma.studioCloudOutput.findMany({
+          where: {
+            status: StudioCloudObjectStatus.PENDING,
+            createdAt: { lt: cutoff },
+          },
+          select: { id: true, storageKey: true, thumbnailKey: true },
+        }),
+      ]);
 
     const keysToDelete: Array<string | null | undefined> = [];
     for (const p of staleProjects) keysToDelete.push(p.storageKey);
     for (const m of staleMedia) keysToDelete.push(m.storageKey, m.thumbnailKey);
     for (const v of stalePreviews)
       keysToDelete.push(v.storageKey, v.thumbnailKey);
+    for (const o of staleOutputs)
+      keysToDelete.push(o.storageKey, o.thumbnailKey);
 
     await Promise.all(
       keysToDelete.map((key) => this.storj.deleteObjectSafe(key)),
     );
 
-    const [delProjects, delMedia, delPreviews] = await Promise.all([
+    const [delProjects, delMedia, delPreviews, delOutputs] = await Promise.all([
       staleProjects.length > 0
         ? this.prisma.studioCloudProject.deleteMany({
             where: { id: { in: staleProjects.map((p) => p.id) } },
@@ -802,12 +864,18 @@ export class StudioAdminService {
             where: { id: { in: stalePreviews.map((v) => v.id) } },
           })
         : Promise.resolve({ count: 0 }),
+      staleOutputs.length > 0
+        ? this.prisma.studioCloudOutput.deleteMany({
+            where: { id: { in: staleOutputs.map((o) => o.id) } },
+          })
+        : Promise.resolve({ count: 0 }),
     ]);
 
     return {
       cleaned_projects: delProjects.count,
       cleaned_media: delMedia.count,
       cleaned_previews: delPreviews.count,
+      cleaned_outputs: delOutputs.count,
     };
   }
 }

@@ -16,20 +16,24 @@ import { ApiHeader, ApiOperation, ApiTags } from '@nestjs/swagger';
 import {
   AbortMultipartUploadDto,
   CommitCloudMediaUploadDto,
+  CommitCloudOutputUploadDto,
   CommitCloudPreviewUploadDto,
   CommitCloudProjectUploadDto,
   CreateCloudFolderDto,
   InitCloudMediaUploadDto,
+  InitCloudOutputUploadDto,
   InitCloudPreviewUploadDto,
   InitCloudProjectUploadDto,
   ListCloudFoldersQueryDto,
   ListCloudMediaQueryDto,
+  ListCloudOutputsQueryDto,
   ListCloudPresetsQueryDto,
   ListCloudPreviewsQueryDto,
   ListCloudProjectsQueryDto,
   MoveCloudItemsDto,
   PatchCloudFolderDto,
   PatchCloudMediaDto,
+  PatchCloudOutputDto,
   PatchCloudPresetDto,
   PatchCloudPreviewDto,
   PatchCloudProjectDto,
@@ -616,6 +620,130 @@ export class StudioCloudController {
     const data = await this.cloudService.deletePreview(req.studioContext!, id);
     return {
       message: 'Preview video deleted successfully',
+      data,
+      statusCode: HttpStatus.OK,
+      date: new Date(),
+    };
+  }
+
+  // ---- Cloud Finished Outputs (Mandatory Team Sync · Team Owner-Only Delete) ----
+
+  @Get('outputs')
+  @ApiOperation({
+    summary:
+      'List Cloud Finished Output videos with folder, search, uploader and sort filters',
+  })
+  async listOutputs(
+    @Req() req: StudioAuthenticatedRequest,
+    @Query() query: ListCloudOutputsQueryDto,
+  ) {
+    const data = await this.cloudService.listOutputs(req.studioContext!, query);
+    return {
+      message: 'Cloud outputs fetched successfully',
+      data,
+      statusCode: HttpStatus.OK,
+      date: new Date(),
+    };
+  }
+
+  @Post('outputs/init-upload')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary:
+      'Initialize direct-to-Storj presigned single or multipart upload for a finished output MP4 (with SHA-256 deduplication)',
+  })
+  async initOutputUpload(
+    @Req() req: StudioAuthenticatedRequest,
+    @Body() dto: InitCloudOutputUploadDto,
+  ) {
+    const data = await this.cloudService.initOutputUpload(
+      req.studioContext!,
+      dto,
+    );
+    return {
+      message: 'Output upload initialized',
+      data,
+      statusCode: HttpStatus.OK,
+      date: new Date(),
+    };
+  }
+
+  @Post('outputs/:id/commit')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Verify and commit an uploaded finished output MP4 on Storj S3',
+  })
+  async commitOutputUpload(
+    @Req() req: StudioAuthenticatedRequest,
+    @Param('id') id: string,
+    @Body() dto: CommitCloudOutputUploadDto,
+  ) {
+    const data = await this.cloudService.commitOutputUpload(
+      req.studioContext!,
+      id,
+      dto,
+    );
+    return {
+      message: 'Output video committed successfully',
+      data,
+      statusCode: HttpStatus.OK,
+      date: new Date(),
+    };
+  }
+
+  @Get('outputs/:id/download-url')
+  @ApiOperation({
+    summary:
+      'Generate presigned download & inline stream URLs for a Cloud finished output video',
+  })
+  async getOutputDownloadUrl(
+    @Req() req: StudioAuthenticatedRequest,
+    @Param('id') id: string,
+  ) {
+    const data = await this.cloudService.getOutputDownloadUrl(
+      req.studioContext!,
+      id,
+    );
+    return {
+      message: 'Output download URL generated',
+      data,
+      statusCode: HttpStatus.OK,
+      date: new Date(),
+    };
+  }
+
+  @Patch('outputs/:id')
+  @ApiOperation({ summary: 'Rename or move a Cloud finished output video' })
+  async patchOutput(
+    @Req() req: StudioAuthenticatedRequest,
+    @Param('id') id: string,
+    @Body() dto: PatchCloudOutputDto,
+  ) {
+    const data = await this.cloudService.patchOutput(
+      req.studioContext!,
+      id,
+      dto,
+    );
+    return {
+      message: 'Output video updated successfully',
+      data,
+      statusCode: HttpStatus.OK,
+      date: new Date(),
+    };
+  }
+
+  @Delete('outputs/:id')
+  @ApiOperation({
+    summary:
+      'Delete a Cloud finished output video (Team Owner / Admin / Personal Owner only)',
+  })
+  async deleteOutput(
+    @Req() req: StudioAuthenticatedRequest,
+    @Param('id') id: string,
+  ) {
+    const data = await this.cloudService.deleteOutput(req.studioContext!, id);
+    return {
+      message: 'Output video deleted successfully',
       data,
       statusCode: HttpStatus.OK,
       date: new Date(),
