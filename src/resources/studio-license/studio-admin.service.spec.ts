@@ -138,6 +138,12 @@ describe('StudioAdminService — Delete License, Team Members & Pagination', () 
             thumbnailKey: null,
           },
         ],
+        outputs: [
+          {
+            storageKey: 'workspaces/ws-1/outputs/o1/final.mp4',
+            thumbnailKey: 'workspaces/ws-1/outputs/o1/thumb.jpg',
+          },
+        ],
       },
     });
     txMock.studioLicense.deleteMany.mockResolvedValueOnce({ count: 2 });
@@ -152,13 +158,13 @@ describe('StudioAdminService — Delete License, Team Members & Pagination', () 
       deleted: true,
       license_key: owner.licenseKey,
       deleted_member_keys: 2,
-      deleted_storage_objects: 5,
+      deleted_storage_objects: 7,
     });
     expect(txMock.studioLicense.deleteMany).toHaveBeenCalledTimes(1);
     expect(txMock.studioLicense.delete).toHaveBeenCalledWith({
       where: { id: owner.id },
     });
-    expect(storjMock.deleteObjectSafe).toHaveBeenCalledTimes(5);
+    expect(storjMock.deleteObjectSafe).toHaveBeenCalledTimes(7);
   });
 
   it('deletes a MEMBER license cleanly without deleting workspace S3 objects', async () => {

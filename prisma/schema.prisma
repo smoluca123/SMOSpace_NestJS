@@ -690,6 +690,7 @@ enum StudioCloudFolderScope {
   PROJECT
   PREVIEW
   PRESET
+  OUTPUT
 }
 
 model StudioLicense {
@@ -732,6 +733,7 @@ model StudioLicense {
   createdProjects      StudioCloudProject[]      @relation("ProjectCreatedBy")
   createdMediaAssets   StudioCloudMediaAsset[]   @relation("MediaCreatedBy")
   createdPreviewVideos StudioCloudPreviewVideo[] @relation("PreviewCreatedBy")
+  createdOutputs       StudioCloudOutput[]       @relation("OutputCreatedBy")
 
   @@index([status, plan])
   @@index([hwid])
@@ -794,6 +796,7 @@ model StudioCloudWorkspace {
   projects      StudioCloudProject[]
   mediaAssets   StudioCloudMediaAsset[]
   previewVideos StudioCloudPreviewVideo[]
+  outputs       StudioCloudOutput[]
 
   @@map("studio_cloud_workspaces")
 }
@@ -817,6 +820,7 @@ model StudioCloudFolder {
   projects         StudioCloudProject[]
   mediaAssets      StudioCloudMediaAsset[]
   previewVideos    StudioCloudPreviewVideo[]
+  outputs          StudioCloudOutput[]
 
   @@index([workspaceId, scope, parentId])
   @@index([workspaceId, createdByLicenseId])
@@ -946,4 +950,39 @@ model StudioCloudPreviewVideo {
   @@index([workspaceId, folderId])
   @@index([workspaceId, createdByLicenseId])
   @@map("studio_cloud_preview_videos")
+}
+
+model StudioCloudOutput {
+  id                 String                  @id @default(uuid())
+  workspaceId        String                  @map("workspace_id")
+  folderId           String?                 @map("folder_id")
+  title              String
+  fileName           String                  @map("file_name")
+  sourceUrl          String?                 @map("source_url") @db.Text
+  postCode           String?                 @map("post_code")
+  aspectRatio        String                  @default("9:16") @map("aspect_ratio")
+  resolution         String                  @default("1080x1920")
+  fps                Int                     @default(30)
+  durationSec        Float                   @default(0) @map("duration_sec")
+  boxCount           Int                     @default(0) @map("box_count")
+  storageKey         String                  @unique @map("storage_key")
+  thumbnailKey       String?                 @map("thumbnail_key")
+  sizeBytes          BigInt                  @default(0) @map("size_bytes")
+  thumbnailSizeBytes BigInt                  @default(0) @map("thumbnail_size_bytes")
+  checksumSha256     String                  @map("checksum_sha256")
+  status             StudioCloudObjectStatus @default(PENDING)
+  createdByLicenseId String?                 @map("created_by_license_id")
+  createdByLabel     String?                 @map("created_by_label")
+  createdAt          DateTime                @default(now()) @map("created_at")
+  updatedAt          DateTime                @updatedAt @map("updated_at")
+
+  workspace        StudioCloudWorkspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  folder           StudioCloudFolder?   @relation(fields: [folderId], references: [id], onDelete: SetNull)
+  createdByLicense StudioLicense?       @relation("OutputCreatedBy", fields: [createdByLicenseId], references: [id], onDelete: SetNull)
+
+  @@index([workspaceId, status, createdAt])
+  @@index([workspaceId, checksumSha256])
+  @@index([workspaceId, folderId])
+  @@index([workspaceId, createdByLicenseId])
+  @@map("studio_cloud_outputs")
 }
