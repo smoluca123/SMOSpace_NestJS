@@ -23,6 +23,10 @@ import {
   ValidateIf,
 } from 'class-validator';
 import { HwidResetQuotaEvaluation } from 'src/resources/studio-license/studio-license.policy';
+import {
+  StudioLicenseAttestation,
+  StudioLicenseEntitlements,
+} from 'src/resources/studio-license/studio-license-crypto';
 
 export class VerifyStudioLicenseDto {
   @ApiProperty({ example: 'TS-LIFE-A7K9-M2P4-X8Q3' })
@@ -36,6 +40,79 @@ export class VerifyStudioLicenseDto {
   @IsNotEmpty()
   @MaxLength(128)
   hwid: string;
+
+  @ApiPropertyOptional({ example: 'TS2-9A1B2C3D4E5F6789AABBCCDD' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  hwid_v2?: string;
+
+  @ApiPropertyOptional({
+    description: 'Hashed multi-factor hardware components for clone detection',
+  })
+  @IsOptional()
+  @IsObject()
+  hwid_factors?: Record<string, string>;
+
+  @ApiPropertyOptional({
+    description: 'Per-request random hex nonce echoed inside Ed25519 attestation',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  nonce?: string;
+
+  @ApiPropertyOptional({
+    description: 'Per-launch session ID for concurrent multi-PC detection',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  session_id?: string;
+
+  @ApiPropertyOptional({ example: '1.0.0' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(32)
+  app_version?: string;
+
+  @ApiPropertyOptional({ example: 'win32' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(32)
+  platform?: string;
+}
+
+export class HeartbeatStudioLicenseDto {
+  @ApiProperty({ example: 'TS-LIFE-A7K9-M2P4-X8Q3' })
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(128)
+  license_key: string;
+
+  @ApiProperty({ example: 'TS-9A1B2C3D4E5F6789' })
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(128)
+  hwid: string;
+
+  @ApiPropertyOptional({ example: 'TS2-9A1B2C3D4E5F6789AABBCCDD' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  hwid_v2?: string;
+
+  @ApiProperty({ example: 'f3a91c8b02d44e1199ab001122334455' })
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(128)
+  session_id: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  nonce?: string;
 
   @ApiPropertyOptional({ example: '1.0.0' })
   @IsOptional()
@@ -62,6 +139,29 @@ export class ResetStudioLicenseHwidDto {
   @IsNotEmpty()
   @MaxLength(128)
   new_hwid: string;
+
+  @ApiPropertyOptional({ example: 'TS2-9A1B2C3D4E5F6789AABBCCDD' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  hwid_v2?: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsObject()
+  hwid_factors?: Record<string, string>;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  nonce?: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  session_id?: string;
 
   @ApiPropertyOptional({ example: 'Đổi sang máy tính mới' })
   @IsOptional()
@@ -397,6 +497,7 @@ export type StudioLicenseErrorCode =
   | 'REVOKED'
   | 'SUSPENDED'
   | 'HWID_MISMATCH'
+  | 'CONCURRENT_SESSION'
   | 'RESET_NOT_ALLOWED_FOR_PLAN'
   | 'RESET_QUOTA_EXCEEDED'
   | 'PARENT_LICENSE_INACTIVE';
@@ -426,4 +527,9 @@ export interface StudioLicenseVerifyResponse {
   cloud_storage_used_bytes: number;
   member_label: string | null;
   parent_license_masked: string | null;
+  server_time_utc?: string;
+  entitlements?: StudioLicenseEntitlements | null;
+  attestation?: StudioLicenseAttestation;
+  signature?: string | null;
+  offline_lease_token?: string | null;
 }
