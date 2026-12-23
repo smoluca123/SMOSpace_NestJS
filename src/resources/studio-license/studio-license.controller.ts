@@ -23,6 +23,7 @@ import {
   AdminResetHwidDto,
   AdminUpdateLicenseDto,
   AdminWorkspaceObjectsQueryDto,
+  HeartbeatStudioLicenseDto,
   ResetStudioLicenseHwidDto,
   VerifyStudioLicenseDto,
 } from 'src/resources/studio-license/dto/studio-license.dto';
@@ -79,6 +80,29 @@ export class StudioLicenseController {
   })
   async resetHwid(@Body() dto: ResetStudioLicenseHwidDto, @Req() req: Request) {
     const data = await this.licenseService.resetHwidByUser(
+      dto,
+      this.extractClientIp(req),
+    );
+    return {
+      message: data.message,
+      data,
+      statusCode: HttpStatus.OK,
+      date: new Date(),
+    };
+  }
+
+  @Post('heartbeat')
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ default: { limit: 30, ttl: 60000 } })
+  @ApiOperation({
+    summary:
+      'Periodic session heartbeat with concurrent multi-PC detection and 24h Ed25519 lease refresh',
+  })
+  async heartbeat(
+    @Body() dto: HeartbeatStudioLicenseDto,
+    @Req() req: Request,
+  ) {
+    const data = await this.licenseService.heartbeatLicense(
       dto,
       this.extractClientIp(req),
     );
