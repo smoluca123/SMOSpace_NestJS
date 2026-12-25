@@ -994,11 +994,14 @@ enum StudioStoreAssetCategory {
   FONT
   CAMERA_FX
   TRANSITION
+  KINETIC_TEXT
+  MOTION
 }
 
 model StudioStoreAsset {
   id                 String                   @id @default(uuid())
   slug               String                   @unique
+  presetKey          String?                  @map("preset_key")
   title              String
   description        String                   @default("") @db.Text
   category           StudioStoreAssetCategory
