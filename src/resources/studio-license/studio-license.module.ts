@@ -10,12 +10,16 @@ import { StudioCloudService } from 'src/resources/studio-license/studio-cloud.se
 import { StudioLicenseController } from 'src/resources/studio-license/studio-license.controller';
 import { StudioLicenseService } from 'src/resources/studio-license/studio-license.service';
 import { StudioPreviewPublicController } from 'src/resources/studio-license/studio-preview-public.controller';
+import { StudioStoreController } from 'src/resources/studio-license/studio-store.controller';
+import { StudioStoreService } from 'src/resources/studio-license/studio-store.service';
 import { StudioTeamController } from 'src/resources/studio-license/studio-team.controller';
 import { StudioTeamService } from 'src/resources/studio-license/studio-team.service';
 
 @Module({
   imports: [PrismaModule],
   controllers: [
+    // Register StudioStoreController before StudioLicenseController so /admin/store/* never collides with /admin/:licenseKey
+    StudioStoreController,
     StudioLicenseController,
     StudioTeamController,
     StudioCloudController,
@@ -27,6 +31,7 @@ import { StudioTeamService } from 'src/resources/studio-license/studio-team.serv
     StudioTeamService,
     StudioCloudFolderService,
     StudioCloudService,
+    StudioStoreService,
     StudioAdminService,
     StudioLicenseAdminGuard,
     StudioLicenseAuthGuard,
@@ -36,6 +41,7 @@ import { StudioTeamService } from 'src/resources/studio-license/studio-team.serv
     StudioTeamService,
     StudioCloudFolderService,
     StudioCloudService,
+    StudioStoreService,
     StorjS3Service,
   ],
 })

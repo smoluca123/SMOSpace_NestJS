@@ -804,37 +804,49 @@ export class StudioAdminService {
   async cleanupPendingUploads() {
     const cutoff = new Date(Date.now() - STALE_PENDING_WINDOW_MS);
 
-    const [staleProjects, staleMedia, stalePreviews, staleOutputs] =
-      await Promise.all([
-        this.prisma.studioCloudProject.findMany({
-          where: {
-            status: StudioCloudObjectStatus.PENDING,
-            createdAt: { lt: cutoff },
-          },
-          select: { id: true, storageKey: true },
-        }),
-        this.prisma.studioCloudMediaAsset.findMany({
-          where: {
-            status: StudioCloudObjectStatus.PENDING,
-            createdAt: { lt: cutoff },
-          },
-          select: { id: true, storageKey: true, thumbnailKey: true },
-        }),
-        this.prisma.studioCloudPreviewVideo.findMany({
-          where: {
-            status: StudioCloudObjectStatus.PENDING,
-            createdAt: { lt: cutoff },
-          },
-          select: { id: true, storageKey: true, thumbnailKey: true },
-        }),
-        this.prisma.studioCloudOutput.findMany({
-          where: {
-            status: StudioCloudObjectStatus.PENDING,
-            createdAt: { lt: cutoff },
-          },
-          select: { id: true, storageKey: true, thumbnailKey: true },
-        }),
-      ]);
+    const [
+      staleProjects,
+      staleMedia,
+      stalePreviews,
+      staleOutputs,
+      staleStoreAssets,
+    ] = await Promise.all([
+      this.prisma.studioCloudProject.findMany({
+        where: {
+          status: StudioCloudObjectStatus.PENDING,
+          createdAt: { lt: cutoff },
+        },
+        select: { id: true, storageKey: true },
+      }),
+      this.prisma.studioCloudMediaAsset.findMany({
+        where: {
+          status: StudioCloudObjectStatus.PENDING,
+          createdAt: { lt: cutoff },
+        },
+        select: { id: true, storageKey: true, thumbnailKey: true },
+      }),
+      this.prisma.studioCloudPreviewVideo.findMany({
+        where: {
+          status: StudioCloudObjectStatus.PENDING,
+          createdAt: { lt: cutoff },
+        },
+        select: { id: true, storageKey: true, thumbnailKey: true },
+      }),
+      this.prisma.studioCloudOutput.findMany({
+        where: {
+          status: StudioCloudObjectStatus.PENDING,
+          createdAt: { lt: cutoff },
+        },
+        select: { id: true, storageKey: true, thumbnailKey: true },
+      }),
+      this.prisma.studioStoreAsset.findMany({
+        where: {
+          status: StudioCloudObjectStatus.PENDING,
+          createdAt: { lt: cutoff },
+        },
+        select: { id: true, s3Key: true, previewS3Key: true },
+      }),
+    ]);
 
     const keysToDelete: Array<string | null | undefined> = [];
     for (const p of staleProjects) keysToDelete.push(p.storageKey);
@@ -843,39 +855,48 @@ export class StudioAdminService {
       keysToDelete.push(v.storageKey, v.thumbnailKey);
     for (const o of staleOutputs)
       keysToDelete.push(o.storageKey, o.thumbnailKey);
+    for (const a of staleStoreAssets)
+      keysToDelete.push(a.s3Key, a.previewS3Key);
 
     await Promise.all(
       keysToDelete.map((key) => this.storj.deleteObjectSafe(key)),
     );
 
-    const [delProjects, delMedia, delPreviews, delOutputs] = await Promise.all([
-      staleProjects.length > 0
-        ? this.prisma.studioCloudProject.deleteMany({
-            where: { id: { in: staleProjects.map((p) => p.id) } },
-          })
-        : Promise.resolve({ count: 0 }),
-      staleMedia.length > 0
-        ? this.prisma.studioCloudMediaAsset.deleteMany({
-            where: { id: { in: staleMedia.map((m) => m.id) } },
-          })
-        : Promise.resolve({ count: 0 }),
-      stalePreviews.length > 0
-        ? this.prisma.studioCloudPreviewVideo.deleteMany({
-            where: { id: { in: stalePreviews.map((v) => v.id) } },
-          })
-        : Promise.resolve({ count: 0 }),
-      staleOutputs.length > 0
-        ? this.prisma.studioCloudOutput.deleteMany({
-            where: { id: { in: staleOutputs.map((o) => o.id) } },
-          })
-        : Promise.resolve({ count: 0 }),
-    ]);
+    const [delProjects, delMedia, delPreviews, delOutputs, delStoreAssets] =
+      await Promise.all([
+        staleProjects.length > 0
+          ? this.prisma.studioCloudProject.deleteMany({
+              where: { id: { in: staleProjects.map((p) => p.id) } },
+            })
+          : Promise.resolve({ count: 0 }),
+        staleMedia.length > 0
+          ? this.prisma.studioCloudMediaAsset.deleteMany({
+              where: { id: { in: staleMedia.map((m) => m.id) } },
+            })
+          : Promise.resolve({ count: 0 }),
+        stalePreviews.length > 0
+          ? this.prisma.studioCloudPreviewVideo.deleteMany({
+              where: { id: { in: stalePreviews.map((v) => v.id) } },
+            })
+          : Promise.resolve({ count: 0 }),
+        staleOutputs.length > 0
+          ? this.prisma.studioCloudOutput.deleteMany({
+              where: { id: { in: staleOutputs.map((o) => o.id) } },
+            })
+          : Promise.resolve({ count: 0 }),
+        staleStoreAssets.length > 0
+          ? this.prisma.studioStoreAsset.deleteMany({
+              where: { id: { in: staleStoreAssets.map((a) => a.id) } },
+            })
+          : Promise.resolve({ count: 0 }),
+      ]);
 
     return {
       cleaned_projects: delProjects.count,
       cleaned_media: delMedia.count,
       cleaned_previews: delPreviews.count,
       cleaned_outputs: delOutputs.count,
+      cleaned_store_assets: delStoreAssets.count,
     };
   }
 }
