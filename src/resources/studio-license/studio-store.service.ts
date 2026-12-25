@@ -31,6 +31,8 @@ const CATEGORY_TO_PRISMA: Record<
   font: StudioStoreAssetCategory.FONT,
   camera_fx: StudioStoreAssetCategory.CAMERA_FX,
   transition: StudioStoreAssetCategory.TRANSITION,
+  kinetic_text: StudioStoreAssetCategory.KINETIC_TEXT,
+  motion: StudioStoreAssetCategory.MOTION,
 };
 
 const PRISMA_TO_CATEGORY: Record<
@@ -43,11 +45,14 @@ const PRISMA_TO_CATEGORY: Record<
   [StudioStoreAssetCategory.FONT]: 'font',
   [StudioStoreAssetCategory.CAMERA_FX]: 'camera_fx',
   [StudioStoreAssetCategory.TRANSITION]: 'transition',
+  [StudioStoreAssetCategory.KINETIC_TEXT]: 'kinetic_text',
+  [StudioStoreAssetCategory.MOTION]: 'motion',
 };
 
 export interface SerializedStudioStoreAsset {
   id: string;
   slug: string;
+  preset_key: string | null;
   title: string;
   description: string;
   category: StudioStoreCategoryWire;
@@ -116,12 +121,21 @@ export class StudioStoreService {
     row: StudioStoreAsset,
   ): Promise<SerializedStudioStoreAsset> {
     let previewUrl: string | null = null;
-    if (row.previewS3Key && this.storj.isConfigured()) {
-      previewUrl = await this.storj.createPresignedGetUrl({
-        key: row.previewS3Key,
-        expiresSec: 3600,
-        inlineContentType: 'image/jpeg',
-      });
+    if (this.storj.isConfigured()) {
+      if (row.previewS3Key) {
+        previewUrl = await this.storj.createPresignedGetUrl({
+          key: row.previewS3Key,
+          expiresSec: 3600,
+          inlineContentType: 'image/jpeg',
+        });
+      } else if (row.category === StudioStoreAssetCategory.SFX) {
+        // Allow direct inline audition of Cloud SFX packs before downloading.
+        previewUrl = await this.storj.createPresignedGetUrl({
+          key: row.s3Key,
+          expiresSec: 3600,
+          inlineContentType: row.mimeType || 'audio/wav',
+        });
+      }
     }
 
     const tags = Array.isArray(row.tags)
@@ -137,6 +151,7 @@ export class StudioStoreService {
     return {
       id: row.id,
       slug: row.slug,
+      preset_key: row.presetKey,
       title: row.title,
       description: row.description,
       category: PRISMA_TO_CATEGORY[row.category],
@@ -287,6 +302,7 @@ export class StudioStoreService {
     const created = await this.prisma.studioStoreAsset.create({
       data: {
         slug,
+        presetKey: dto.preset_key?.trim().slice(0, 64) || null,
         title: dto.title.trim().slice(0, 160),
         description: (dto.description || '').trim().slice(0, 500),
         category: prismaCategory,

@@ -21,6 +21,7 @@ function makeStoreAsset(
   return {
     id: 'asset-uuid-1',
     slug: 'warm-light-leak-abc123',
+    presetKey: null,
     title: 'Light Leak Nắng Ấm',
     description: 'Phủ ánh sáng film điện ảnh 4K',
     category: StudioStoreAssetCategory.VIDEO_OVERLAY,

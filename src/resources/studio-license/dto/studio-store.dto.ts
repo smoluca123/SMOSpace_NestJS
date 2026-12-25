@@ -23,6 +23,8 @@ export const STUDIO_STORE_CATEGORIES = [
   'font',
   'camera_fx',
   'transition',
+  'kinetic_text',
+  'motion',
 ] as const;
 
 export type StudioStoreCategoryWire = (typeof STUDIO_STORE_CATEGORIES)[number];
@@ -61,6 +63,12 @@ export class AdminInitStoreAssetUploadDto {
   @IsNotEmpty()
   @MaxLength(96)
   slug: string;
+
+  @ApiPropertyOptional({ example: 'zoom_punch' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  preset_key?: string | null;
 
   @ApiProperty({ example: 'Light Leak Nắng Ấm 4K' })
   @IsString()
