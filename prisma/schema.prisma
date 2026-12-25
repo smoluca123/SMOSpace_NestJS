@@ -986,3 +986,43 @@ model StudioCloudOutput {
   @@index([workspaceId, createdByLicenseId])
   @@map("studio_cloud_outputs")
 }
+
+enum StudioStoreAssetCategory {
+  VIDEO_OVERLAY
+  COLOR_LUT
+  SFX
+  FONT
+  CAMERA_FX
+  TRANSITION
+}
+
+model StudioStoreAsset {
+  id                 String                   @id @default(uuid())
+  slug               String                   @unique
+  title              String
+  description        String                   @default("") @db.Text
+  category           StudioStoreAssetCategory
+  subCategory        String                   @default("featured") @map("sub_category")
+  tags               Json                     @default("[]")
+  accentColor        String                   @default("#f59e0b") @map("accent_color")
+  fileName           String                   @map("file_name")
+  mimeType           String                   @map("mime_type")
+  s3Key              String                   @unique @map("s3_key")
+  previewS3Key       String?                  @map("preview_s3_key")
+  fileSizeBytes      BigInt                   @default(0) @map("file_size_bytes")
+  durationSec        Float?                   @map("duration_sec")
+  checksumSha256     String                   @map("checksum_sha256")
+  version            Int                      @default(1)
+  defaultBlendMode   String?                  @map("default_blend_mode")
+  defaultDurationSec Float?                   @map("default_duration_sec")
+  metadata           Json?
+  status             StudioCloudObjectStatus  @default(PENDING)
+  isFeatured         Boolean                  @default(false) @map("is_featured")
+  downloadCount      Int                      @default(0) @map("download_count")
+  createdAt          DateTime                 @default(now()) @map("created_at")
+  updatedAt          DateTime                 @updatedAt @map("updated_at")
+
+  @@index([category, status, isFeatured])
+  @@index([status, createdAt])
+  @@map("studio_store_assets")
+}
